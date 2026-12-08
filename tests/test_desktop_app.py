@@ -98,13 +98,16 @@ def free_port() -> int:
 
 def test_the_window_starts_and_stops_its_dashboard_process(tmp_path):
     port = free_port()
-    serve = ("import http.server, sys; print('serving', flush=True); "
-             f"http.server.HTTPServer(('127.0.0.1', {port}), http.server.BaseHTTPRequestHandler).serve_forever()")
+    serve = ("import socket; s = socket.socket(); "                       # a plain listener: nothing to look up, on any system
+             f"s.bind(('127.0.0.1', {port})); s.listen(); print('serving', flush=True)" + chr(10)
+             + "while True: s.accept()[0].close()")
     dash = desktop.Dashboard(tmp_path, port, command=[sys.executable, "-c", serve])
     assert dash.url == f"http://127.0.0.1:{port}/" and not dash.alive()
     dash.start()
     try:
-        assert dash.wait_ready(30) and dash.alive() and not dash.found
+        assert not dash.found, "the port answered before anything was started"
+        assert dash.wait_ready(60), dash.log_tail()
+        assert dash.alive()
         assert json.loads(dash.pid_file.read_text()) == dash.process.pid
 
         again = desktop.Dashboard(tmp_path, port, command=[sys.executable, "-c", "raise SystemExit(3)"])

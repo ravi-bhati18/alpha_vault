@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -1927,13 +1928,22 @@ def make_handler(api: Api, allowed_hosts: set[str]):
     return Handler
 
 
+class LocalServer(ThreadingHTTPServer):
+    """The standard server asks the system for the full name of its address when it starts. For 127.0.0.1 that
+    answer is never used, and on some computers (Macs above all) the question takes many seconds."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def serve(settings: Settings, port: int = 8765, open_browser: bool = True) -> None:
     db.connect(settings.db_path).close()  # make sure the schema is current
     api = Api(settings)
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     url = f"http://127.0.0.1:{port}/"
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(api, hosts))
+        server = LocalServer(("127.0.0.1", port), make_handler(api, hosts))
     except OSError:       # the port is taken: almost always this dashboard, started before
         print(f"Port {port} is in use. If the dashboard is already running, it is at {url}")
         if open_browser:
