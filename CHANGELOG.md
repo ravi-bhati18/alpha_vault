@@ -1,8 +1,16 @@
 # Changes
 
+## 0.1.1
+
+The first version with a release to download.
+
+- Runs on Python 3.11: one line only Python 3.12 accepted stopped the program from starting there.
+- The tests run on GitHub for every push, on Python 3.11 and 3.12.
+- The dashboard of an installed copy uses port 8780 (named in `app.json`).
+
 ## 0.1.0
 
-First public release.
+First public version (no release to download).
 
 - Local vault: settings options, operators, datasets, data fields, your alphas and your diversity, in one
   SQLite file on your computer, with the raw API responses archived next to it.
