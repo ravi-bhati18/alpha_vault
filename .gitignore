@@ -1,0 +1,29 @@
+# Secrets
+.env
+.brain_credentials
+.brain_vault_session.json
+
+# Your own data, logs and notes: they never leave your computer
+data/
+logs/
+notes/
+*.db
+*.db-wal
+*.db-shm
+
+# Left by the installer and the updater
+.installed.json
+*.new
+*.updating
+*.old
+dist/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Marker of the build script
+.alpha-vault-public

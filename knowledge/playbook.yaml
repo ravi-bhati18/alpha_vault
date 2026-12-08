@@ -1,0 +1,170 @@
+# Research playbook: documented return mechanisms and the transformation that fits each kind of data.
+#
+# Two uses:
+#   1. Shown to the LLM researcher as background (title + mechanism), so that weaker / free models
+#      start from known economics instead of guessing.
+#   2. The offline planner: when no LLM is reachable, the agent still works, but only with these
+#      recipes on fields whose description matches the recipe's kind of data.
+#
+# Rules for templates: {x} is the field (already backfilled, vectors already reduced), {g} is the
+# peer group. Write every template so that a HIGHER value means "expect a higher return": if the
+# relation is inverse the minus sign goes into the template. Results with the wrong sign refute the
+# recipe for that field; the agent never flips signs.
+#
+# Add your own recipes freely; the agent loads this file at start.
+
+recipes:
+  - id: revision_drift
+    kinds: [estimate_revision]
+    title: Analyst revision drift
+    mechanism: Analysts revise in steps and investors anchor on old numbers, so prices keep moving in the direction of recent revisions for weeks.
+    turnover: medium
+    refute_if: Sign is not positive across horizons, or the effect disappears after industry neutralisation.
+    templates:
+      - "group_rank({x}, {g})"
+      - "group_rank(ts_delta({x}, 21), {g})"
+      - "rank(ts_mean({x}, 63))"
+      - "ts_zscore({x}, 126)"
+
+  - id: surprise_drift
+    kinds: [surprise]
+    title: Post-announcement drift
+    mechanism: The market underreacts to earnings and sales surprises; returns drift in the direction of the surprise for one to three months.
+    turnover: medium
+    refute_if: No positive relation at a 1-3 month horizon.
+    templates:
+      - "group_rank({x}, {g})"
+      - "rank(ts_decay_linear({x}, 21))"
+      - "group_rank(ts_mean({x}, 63), {g})"
+
+  - id: estimate_change
+    kinds: [analyst_estimate]
+    title: Change in consensus expectations
+    mechanism: Rising consensus estimates signal improving fundamentals before they are fully priced; the level relative to price is a forward yield.
+    turnover: low
+    refute_if: Neither the change in the estimate nor the estimate-to-price yield predicts returns with a positive sign.
+    templates:
+      - "group_rank(ts_delta({x}, 63), {g})"
+      - "group_rank({x} / close, {g})"
+      - "ts_zscore({x}, 252)"
+
+  - id: sentiment_shift
+    kinds: [sentiment]
+    title: Sentiment improvement
+    mechanism: A shift in tone relative to the stock's own recent history carries new information that is absorbed over days, not instantly.
+    turnover: high
+    refute_if: Short-horizon change in sentiment has no positive relation, or turnover makes fitness collapse.
+    templates:
+      - "rank(ts_mean({x}, 5) - ts_mean({x}, 63))"
+      - "group_rank(ts_zscore({x}, 63), {g})"
+      - "rank(ts_decay_linear({x}, 10))"
+
+  - id: attention_reversal
+    kinds: [news_event]
+    title: Abnormal attention reverses
+    mechanism: Unusual news or attention volume attracts retail buying and overreaction; the price move partly reverses once attention fades.
+    turnover: high
+    refute_if: Abnormal attention is not followed by lower relative returns.
+    templates:
+      - "-rank(ts_zscore({x}, 63))"
+      - "-group_rank({x} / ts_mean({x}, 126), {g})"
+      - "-rank(ts_decay_linear(ts_zscore({x}, 63), 5))"
+
+  - id: short_pressure
+    kinds: [short_interest]
+    title: Short sellers are informed
+    mechanism: Short sellers pay to hold their positions and are right on average, so heavily and increasingly shorted stocks underperform.
+    turnover: low
+    refute_if: High or rising short interest is not followed by lower returns.
+    templates:
+      - "-group_rank({x}, {g})"
+      - "-rank(ts_delta({x}, 21))"
+      - "-ts_zscore({x}, 126)"
+
+  - id: smart_money_flow
+    kinds: [holdings]
+    title: Accumulation by informed holders
+    mechanism: Institutions and insiders build positions slowly; the change in their holdings leads the price because disclosure is delayed and partial.
+    turnover: low
+    refute_if: Increases in holdings do not predict higher returns over one to two quarters.
+    templates:
+      - "group_rank(ts_delta({x}, 63), {g})"
+      - "rank(ts_delta({x}, 126))"
+      - "ts_zscore({x}, 252)"
+
+  - id: implied_vol_premium
+    kinds: [option_implied]
+    title: Expensive options, lower returns
+    mechanism: High or rising implied volatility marks stocks in demand for lottery-like payoffs or hedging; they are overpriced and underperform peers.
+    turnover: medium
+    refute_if: Stocks with high or rising implied volatility do not underperform their peers.
+    templates:
+      - "-group_rank({x}, {g})"
+      - "-rank(ts_delta({x}, 21))"
+      - "-ts_zscore({x}, 63)"
+
+  - id: model_score_level
+    kinds: [model_score]
+    title: Vendor score and its trend
+    mechanism: A vendor's composite score compresses information that the market prices slowly; both the level against peers and its recent improvement can matter.
+    turnover: medium
+    refute_if: Neither the peer-relative level nor the change in the score has a consistent positive sign.
+    templates:
+      - "group_rank({x}, {g})"
+      - "rank(ts_mean({x}, 21))"
+      - "group_rank(ts_delta({x}, 63), {g})"
+      - "ts_rank({x}, 126)"
+
+  - id: fundamental_momentum
+    kinds: [fundamental_flow]
+    title: Improving fundamentals
+    mechanism: Year-over-year improvement in cash generation and profitability is persistent and priced with a lag, especially relative to industry peers.
+    turnover: low
+    refute_if: Year-over-year change scaled by size has no positive relation within industries.
+    templates:
+      - "group_rank(ts_delta({x}, 252) / cap, {g})"
+      - "group_rank({x} / cap, {g})"
+      - "ts_zscore({x}, 252)"
+
+  - id: value_yield
+    kinds: [valuation, fundamental_level]
+    title: Cheap relative to fundamentals
+    mechanism: A fundamental quantity that is large relative to market value is a yield; cheap stocks earn a premium for risk or neglect.
+    turnover: low
+    refute_if: The fundamental-to-market-value ratio does not predict returns within industries.
+    templates:
+      - "group_rank({x} / cap, {g})"
+      - "group_rank(ts_rank({x} / cap, 252), {g})"
+      - "rank(ts_delta({x} / cap, 126))"
+
+  - id: low_risk
+    kinds: [risk_factor]
+    title: Low-risk anomaly
+    mechanism: Leverage-constrained investors overpay for risky stocks, so stocks with low risk exposure earn higher risk-adjusted returns.
+    turnover: low
+    refute_if: Lower-risk stocks do not outperform higher-risk peers.
+    templates:
+      - "-group_rank({x}, {g})"
+      - "-rank(ts_mean({x}, 63))"
+      - "-ts_zscore({x}, 126)"
+
+  - id: liquidity_shock
+    kinds: [liquidity]
+    title: Liquidity shock reverses
+    mechanism: A sudden rise in trading activity or cost reflects price pressure from liquidity demand; the pressure reverses over the following days.
+    turnover: high
+    refute_if: Abnormal activity is not followed by lower relative returns.
+    templates:
+      - "-rank(ts_zscore({x}, 21))"
+      - "-group_rank(ts_mean({x}, 5) / ts_mean({x}, 63), {g})"
+
+  - id: relative_change
+    kinds: [other, macro, price]
+    title: Change relative to own history
+    mechanism: A quantity far from its own recent norm, compared with industry peers, flags a company-specific change the market may price with a lag.
+    turnover: medium
+    refute_if: The standardised change has no stable sign across windows.
+    templates:
+      - "group_rank(ts_zscore({x}, 126), {g})"
+      - "rank(ts_delta({x}, 63))"
+      - "group_rank(ts_rank({x}, 252), {g})"

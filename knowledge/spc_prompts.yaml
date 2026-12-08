@@ -1,0 +1,351 @@
+# Thesis library for the SPC lab (Systematic Prediction Challenge).
+#
+# One entry = one prompt. The prompt text is built from it by src/vault/spc.py with the structure BRAIN's SPC
+# FAQ recommends (support.worldquantbrain.com, category "Systematic Prediction Challenge - SPC 2026", read
+# 2026-12-01): a role, one exact task, a defined universe, two or three MEASURABLE factors, an instruction
+# to search the web, ISIN + MIC identifiers, conviction weights, a horizon tied to something concrete, JSON only.
+#
+# Chosen so that the prompts together cover the 3 regions and the 11 sectors (eligibility needs more than
+# 5 of those 14 segments and more than 500 instruments) and overlap as little as possible: every entry has
+# its own universe. These are starting points for my own testing, not forecasts: a prompt earns its weight
+# only after its output is valid and stable on the model I submit it with.
+#
+# region: Americas | EMEA | APAC      sector: one of the 11 GICS sectors, or "" when it spans several
+# long / short: how many names on each side (about 50 in total is what the FAQ recommends)
+
+theses:
+  - id: us_tech_revisions
+    name: US technology - estimate revisions
+    region: Americas
+    sector: Information Technology
+    frequency: Weekly
+    universe: "US-listed information technology companies (software, semiconductors, hardware) with a market capitalisation above USD 5 billion"
+    factors:
+      - "change in the consensus EPS estimate for the next fiscal year over the last 30 days, in percent"
+      - "revenue surprise versus consensus in the most recent quarterly report, in percent"
+      - "whether management raised, kept or cut its guidance in that report"
+    long: "the largest upward estimate revisions together with a revenue beat and raised guidance"
+    short: "the largest downward revisions together with a revenue miss or cut guidance"
+    horizon: "trading days until the company's next scheduled quarterly earnings date"
+
+  - id: us_healthcare_catalysts
+    name: US health care - dated catalysts
+    region: Americas
+    sector: Health Care
+    frequency: Weekly
+    universe: "US-listed biotechnology, pharmaceutical and medical device companies with a market capitalisation above USD 2 billion"
+    factors:
+      - "a dated regulatory or clinical event in the next 90 days (FDA decision date, phase 3 readout, advisory committee meeting)"
+      - "the result of the most recent trial or approval decision for the same product family"
+      - "cash and equivalents divided by the last four quarters of operating cash burn (years of cash)"
+    long: "companies with a dated event, a positive most recent result and more than two years of cash"
+    short: "companies with a dated event, a negative or mixed most recent result and less than one year of cash"
+    horizon: "trading days until the dated event plus five"
+
+  - id: us_financials_rates
+    name: US banks and insurers - margins and credit
+    region: Americas
+    sector: Financials
+    frequency: Monthly
+    universe: "US-listed banks, insurers and asset managers with a market capitalisation above USD 3 billion"
+    factors:
+      - "change in net interest margin versus the previous quarter, in basis points (combined ratio for insurers)"
+      - "change in the provision for credit losses versus the same quarter a year ago, in percent"
+      - "price to tangible book value compared with the company's own five-year median"
+    long: "improving margin, falling provisions and a price to tangible book below the own five-year median"
+    short: "shrinking margin, rising provisions and a price to tangible book above the own five-year median"
+    horizon: "trading days until the next quarterly report"
+
+  - id: us_consumer_disc_demand
+    name: US consumer discretionary - demand and inventory
+    region: Americas
+    sector: Consumer Discretionary
+    frequency: Monthly
+    universe: "US-listed retailers, restaurants, apparel, leisure and automotive companies with a market capitalisation above USD 2 billion"
+    factors:
+      - "same-store or comparable sales growth in the most recent quarter, in percent"
+      - "inventory growth minus sales growth, year on year, in percentage points"
+      - "change in gross margin versus the same quarter a year ago, in basis points"
+    long: "positive comparable sales, inventory growing slower than sales and a rising gross margin"
+    short: "negative comparable sales, inventory growing faster than sales and a falling gross margin"
+    horizon: "trading days until the next quarterly report"
+
+  - id: us_industrials_orders
+    name: US industrials - backlog and orders
+    region: Americas
+    sector: Industrials
+    frequency: Monthly
+    universe: "US-listed machinery, aerospace, defence, transport and building products companies with a market capitalisation above USD 3 billion"
+    factors:
+      - "book-to-bill ratio or order growth reported in the most recent quarter"
+      - "change in backlog versus the same quarter a year ago, in percent"
+      - "change in operating margin versus the same quarter a year ago, in basis points"
+    long: "book-to-bill above 1.1, a growing backlog and a rising operating margin"
+    short: "book-to-bill below 0.9, a shrinking backlog and a falling operating margin"
+    horizon: "trading days until the next quarterly report"
+
+  - id: us_energy_capital_return
+    name: North American energy - cash return
+    region: Americas
+    sector: Energy
+    frequency: Monthly
+    universe: "US- and Canada-listed oil and gas producers, refiners, midstream and oilfield service companies with a market capitalisation above USD 2 billion"
+    factors:
+      - "free cash flow of the last four quarters divided by market capitalisation, in percent"
+      - "dividends plus buybacks of the last four quarters divided by market capitalisation, in percent"
+      - "net debt divided by EBITDA of the last four quarters"
+    long: "free cash flow yield above 10 percent, shareholder return above 6 percent and net debt to EBITDA below 1.5"
+    short: "free cash flow yield below 3 percent and net debt to EBITDA above 3"
+    horizon: "trading days until the next quarterly report or the next announced dividend date, whichever is earlier"
+
+  - id: us_staples_pricing
+    name: US consumer staples - volume versus price
+    region: Americas
+    sector: Consumer Staples
+    frequency: Monthly
+    universe: "US-listed food, beverage, household products and staples retail companies with a market capitalisation above USD 3 billion"
+    factors:
+      - "organic volume growth in the most recent quarter, in percent (not price or mix)"
+      - "change in gross margin versus the same quarter a year ago, in basis points"
+      - "change in the consensus EPS estimate for the current fiscal year over the last 60 days, in percent"
+    long: "positive organic volume, a rising gross margin and upward estimate revisions"
+    short: "negative organic volume for two quarters in a row and downward estimate revisions"
+    horizon: "trading days until the next quarterly report"
+
+  - id: us_reits_occupancy
+    name: US real estate - occupancy and refinancing
+    region: Americas
+    sector: Real Estate
+    frequency: Monthly
+    universe: "US-listed real estate investment trusts with a market capitalisation above USD 2 billion"
+    factors:
+      - "change in occupancy versus the same quarter a year ago, in percentage points"
+      - "same-property net operating income growth in the most recent quarter, in percent"
+      - "share of total debt that matures in the next 24 months, in percent"
+    long: "rising occupancy, same-property income growth above 3 percent and less than 15 percent of debt maturing in 24 months"
+    short: "falling occupancy, negative same-property income growth and more than 30 percent of debt maturing in 24 months"
+    horizon: "trading days until the next quarterly report"
+
+  - id: latam_materials_cycle
+    name: Latin America - miners and materials
+    region: Americas
+    sector: Materials
+    frequency: Monthly
+    universe: "companies listed in Brazil, Mexico, Chile, Peru and Colombia in mining, steel, pulp, cement and chemicals with a market capitalisation above USD 1 billion"
+    factors:
+      - "three-month price change of the company's main commodity (iron ore, copper, pulp, lithium, steel), in percent"
+      - "change in unit cash cost versus the same quarter a year ago, in percent"
+      - "net debt divided by EBITDA of the last four quarters"
+    long: "a rising main commodity price, falling unit cost and net debt to EBITDA below 2"
+    short: "a falling main commodity price, rising unit cost and net debt to EBITDA above 3"
+    horizon: "trading days until the next quarterly report"
+
+  - id: eu_utilities_regulated
+    name: European utilities - regulated growth
+    region: EMEA
+    sector: Utilities
+    frequency: Quarterly
+    universe: "utilities listed in the euro area, the United Kingdom, Switzerland and the Nordic countries (electricity, gas, water, renewables) with a market capitalisation above EUR 2 billion"
+    factors:
+      - "planned annual growth of the regulated asset base in the current investment plan, in percent"
+      - "result of the most recent regulatory price or allowed-return decision (raised, unchanged, lowered)"
+      - "net debt divided by EBITDA of the last four quarters"
+    long: "regulated asset growth above 6 percent a year, a raised or unchanged allowed return and net debt to EBITDA below 5"
+    short: "a lowered allowed return in the last 12 months and net debt to EBITDA above 6"
+    horizon: "trading days until the next dated regulatory decision or results date"
+
+  - id: eu_industrials_orders
+    name: European industrials - order intake
+    region: EMEA
+    sector: Industrials
+    frequency: Monthly
+    universe: "capital goods, automation, aerospace and transport companies listed in Germany, France, Sweden, Switzerland, Italy and the Netherlands with a market capitalisation above EUR 2 billion"
+    factors:
+      - "organic order intake growth in the most recent quarter, in percent"
+      - "book-to-bill ratio of the most recent quarter"
+      - "direction of the full-year guidance at the last report (raised, confirmed, cut)"
+    long: "organic order growth above 5 percent, book-to-bill above 1.05 and raised guidance"
+    short: "negative organic order growth, book-to-bill below 0.95 and cut guidance"
+    horizon: "trading days until the next quarterly report"
+
+  - id: eu_banks_capital
+    name: European banks - capital return
+    region: EMEA
+    sector: Financials
+    frequency: Monthly
+    universe: "banks listed in the euro area, the United Kingdom, Switzerland and the Nordic countries with a market capitalisation above EUR 3 billion"
+    factors:
+      - "CET1 capital ratio minus the bank's own regulatory requirement, in percentage points"
+      - "announced dividends plus buybacks for the current year divided by market capitalisation, in percent"
+      - "change in the consensus EPS estimate for the next fiscal year over the last 60 days, in percent"
+    long: "more than 3 percentage points of surplus capital, an announced payout above 8 percent and upward revisions"
+    short: "less than 1.5 percentage points of surplus capital and downward revisions"
+    horizon: "trading days until the next results date or the announced buyback completion date"
+
+  - id: eu_healthcare_pipeline
+    name: European health care - launches and patents
+    region: EMEA
+    sector: Health Care
+    frequency: Monthly
+    universe: "pharmaceutical, biotechnology and medical technology companies listed in Switzerland, Denmark, the United Kingdom, Germany, France and Belgium with a market capitalisation above EUR 2 billion"
+    factors:
+      - "sales growth of products launched in the last three years, in percent, in the most recent report"
+      - "share of current sales that loses patent protection within the next three years, in percent"
+      - "a dated EMA or FDA decision in the next 120 days"
+    long: "new-product sales growing above 20 percent, less than 10 percent of sales losing protection and a dated decision ahead"
+    short: "more than 25 percent of sales losing protection within three years and new-product sales growing below 5 percent"
+    horizon: "trading days until the dated decision or the next results date"
+
+  - id: uk_staples_value
+    name: UK and Ireland - defensive value
+    region: EMEA
+    sector: Consumer Staples
+    frequency: Quarterly
+    universe: "food, beverage, tobacco, household products and grocery companies listed in the United Kingdom and Ireland with a market capitalisation above GBP 1 billion"
+    factors:
+      - "free cash flow of the last four quarters divided by market capitalisation, in percent"
+      - "dividend cover: earnings per share divided by dividend per share, last fiscal year"
+      - "organic sales growth in the most recent reported period, in percent"
+    long: "free cash flow yield above 7 percent, dividend cover above 1.8 and positive organic growth"
+    short: "free cash flow yield below 3 percent, dividend cover below 1.2 and negative organic growth"
+    horizon: "trading days until the next results or trading update date"
+
+  - id: emea_energy_transition
+    name: EMEA energy - majors and services
+    region: EMEA
+    sector: Energy
+    frequency: Monthly
+    universe: "oil and gas majors, exploration companies and energy service companies listed in the United Kingdom, Norway, France, Italy, Spain, the Netherlands and Saudi Arabia with a market capitalisation above USD 2 billion"
+    factors:
+      - "change in the production guidance for the current year at the last report, in percent"
+      - "announced buyback for the next quarter divided by market capitalisation, in percent"
+      - "break-even oil price published by the company, in USD per barrel"
+    long: "raised production guidance, a quarterly buyback above 1.5 percent of market capitalisation and a break-even below USD 50"
+    short: "cut production guidance, no buyback and a break-even above USD 65"
+    horizon: "trading days until the next quarterly report"
+
+  - id: emea_telecom_cashflow
+    name: EMEA telecom and media - cash flow
+    region: EMEA
+    sector: Communication Services
+    frequency: Quarterly
+    universe: "telecom operators, towers and media companies listed in Europe, the Middle East and South Africa with a market capitalisation above USD 1.5 billion"
+    factors:
+      - "service revenue growth in the most recent quarter, in percent"
+      - "capital expenditure divided by revenue over the last four quarters, in percent, and its direction"
+      - "net debt divided by EBITDA of the last four quarters"
+    long: "positive service revenue growth, falling capital intensity and net debt to EBITDA below 2.5"
+    short: "negative service revenue growth, rising capital intensity and net debt to EBITDA above 3.5"
+    horizon: "trading days until the next quarterly report"
+
+  - id: japan_governance
+    name: Japan - buybacks and governance reform
+    region: APAC
+    sector: ""
+    frequency: Monthly
+    universe: "companies listed on the Tokyo Stock Exchange Prime market with a market capitalisation above JPY 200 billion, excluding banks"
+    factors:
+      - "share buyback announced in the last 90 days divided by market capitalisation, in percent"
+      - "price to book ratio, and whether the company published a plan to raise it (Tokyo Stock Exchange capital efficiency request)"
+      - "net cash divided by market capitalisation, in percent"
+    long: "a buyback above 2 percent announced in the last 90 days, price to book below 1 with a published plan, and net cash above 15 percent"
+    short: "price to book above 3, no buyback in the last two years and a falling return on equity for two years"
+    horizon: "trading days until the announced end of the buyback programme, at most 120"
+
+  - id: japan_tech_exports
+    name: Japan - electronics and automation exporters
+    region: APAC
+    sector: Information Technology
+    frequency: Monthly
+    universe: "Japanese listed semiconductor equipment, electronic components, factory automation and precision instrument companies with a market capitalisation above JPY 150 billion"
+    factors:
+      - "order growth in the most recent quarter versus the same quarter a year ago, in percent"
+      - "revision of the company's own full-year operating profit forecast at the last report, in percent"
+      - "share of sales earned outside Japan, in percent"
+    long: "order growth above 10 percent and an upward revision of the full-year forecast"
+    short: "order decline above 10 percent and a downward revision of the full-year forecast"
+    horizon: "trading days until the next quarterly report"
+
+  - id: india_financials_growth
+    name: India - lenders and insurers
+    region: APAC
+    sector: Financials
+    frequency: Monthly
+    universe: "banks, non-bank lenders and insurers listed on the National Stock Exchange of India with a market capitalisation above INR 200 billion"
+    factors:
+      - "loan growth in the most recent quarter versus a year ago, in percent"
+      - "gross non-performing asset ratio and its change versus the previous quarter, in basis points"
+      - "return on assets of the last four quarters, in percent"
+    long: "loan growth above 15 percent, a falling non-performing ratio and a return on assets above 1.5 percent"
+    short: "loan growth below 8 percent and a rising non-performing ratio for two quarters"
+    horizon: "trading days until the next quarterly results date"
+
+  - id: india_consumer_capex
+    name: India - consumer and capital goods
+    region: APAC
+    sector: Consumer Discretionary
+    frequency: Monthly
+    universe: "automotive, consumer durables, retail and capital goods companies listed on the National Stock Exchange of India with a market capitalisation above INR 150 billion, excluding financial companies"
+    factors:
+      - "volume growth in the most recent quarter or the latest monthly sales release, in percent"
+      - "change in EBITDA margin versus the same quarter a year ago, in basis points"
+      - "change in the consensus EPS estimate for the next fiscal year over the last 60 days, in percent"
+    long: "volume growth above 10 percent, a rising margin and upward estimate revisions"
+    short: "falling volume, a shrinking margin and downward estimate revisions"
+    horizon: "trading days until the next monthly sales release or quarterly results date"
+
+  - id: korea_taiwan_semis
+    name: Korea and Taiwan - semiconductor chain
+    region: APAC
+    sector: Information Technology
+    frequency: Weekly
+    universe: "semiconductor, memory, foundry, packaging and electronic component companies listed in South Korea and Taiwan with a market capitalisation above USD 1 billion"
+    factors:
+      - "latest monthly revenue versus the same month a year ago, in percent (Taiwan companies publish it by the 10th of each month)"
+      - "three-month change in the contract price of the company's main product (DRAM, NAND, wafers), in percent"
+      - "inventory days in the most recent quarter versus a year ago"
+    long: "monthly revenue growth above 20 percent, a rising contract price and falling inventory days"
+    short: "monthly revenue decline, a falling contract price and rising inventory days"
+    horizon: "trading days until the next monthly revenue release or quarterly results date"
+
+  - id: china_hk_internet
+    name: China and Hong Kong - internet and consumer platforms
+    region: APAC
+    sector: Communication Services
+    frequency: Monthly
+    universe: "internet platform, gaming, e-commerce and media companies listed in Hong Kong with a market capitalisation above HKD 20 billion"
+    factors:
+      - "revenue growth in the most recent quarter versus a year ago, in percent"
+      - "share buybacks of the last 12 months divided by market capitalisation, in percent"
+      - "change in adjusted operating margin versus the same quarter a year ago, in basis points"
+    long: "revenue growth above 10 percent, a buyback above 3 percent and a rising margin"
+    short: "falling revenue and a shrinking margin with no buyback"
+    horizon: "trading days until the next quarterly results date"
+
+  - id: australia_materials
+    name: Australia - miners and resources
+    region: APAC
+    sector: Materials
+    frequency: Monthly
+    universe: "mining, metals and resource companies listed on the Australian Securities Exchange with a market capitalisation above AUD 1 billion"
+    factors:
+      - "production versus the company's own guidance in the latest quarterly activities report, in percent"
+      - "all-in sustaining cost per unit and its change versus the previous quarter, in percent"
+      - "three-month price change of the company's main commodity, in percent"
+    long: "production at or above guidance, falling unit cost and a rising commodity price"
+    short: "production below guidance, rising unit cost and a falling commodity price"
+    horizon: "trading days until the next quarterly activities report"
+
+  - id: asean_reits_utilities
+    name: Singapore and ASEAN - income stocks
+    region: APAC
+    sector: Real Estate
+    frequency: Quarterly
+    universe: "real estate investment trusts, property companies and utilities listed in Singapore, Malaysia and Thailand with a market capitalisation above USD 700 million"
+    factors:
+      - "distribution per unit growth in the most recent period versus a year ago, in percent"
+      - "gearing: total debt divided by total assets, in percent"
+      - "portfolio occupancy and its change versus a year ago, in percentage points"
+    long: "growing distributions, gearing below 38 percent and rising occupancy"
+    short: "falling distributions for two periods and gearing above 43 percent"
+    horizon: "trading days until the next distribution announcement"

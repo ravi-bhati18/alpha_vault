@@ -1,0 +1,56 @@
+# BRAIN Research Vault settings. Conservative by default: when unsure, go slower.
+
+api:
+  base_url: https://api.worldquantbrain.com
+  timeout_seconds: 60
+
+throttle:
+  max_per_second: 1.0        # local hard cap, applied before every request
+  max_per_minute: 60         # local hard cap over any rolling 60 s window; the server's own
+                             # per-endpoint limits (30/min on list endpoints) are enforced via headers
+  min_remaining_second: 1    # x-ratelimit-remaining-second below this -> sleep 1 s
+  min_remaining_minute: 5    # x-ratelimit-remaining-minute at/below this -> pause
+  low_minute_pause_seconds: 20
+
+retry:
+  max_retries: 5             # for 429 / 5xx / network errors, then the job fails cleanly
+  backoff_base_seconds: 2
+  backoff_max_seconds: 120
+  max_retry_after_seconds: 900   # a Retry-After longer than this aborts instead of sleeping
+  max_polls: 120             # max Retry-After polls on a long-running 200 response
+
+auth:
+  relogin_threshold_seconds: 2000   # re-login when token has less than this left
+  biometrics_max_attempts: 5
+  # Reuse the session cookie across runs (token lives 12 h), so restarts skip biometrics.
+  # The file holds a live token: keep it private; delete it to force a fresh login.
+  persist_session: true
+  session_file: ~/.brain_vault_session.json
+  # The background agent normally waits for you when the session expires. true = it logs in again by itself
+  # with the credentials in .env / ~/.brain_credentials: one attempt per expiry, never repeated after a
+  # rejection (repeated failures can lock the account). If BRAIN asks for biometrics it still needs you.
+  background_relogin: false
+
+# Alpha sync scope (used from Phase 4). Values below are your choices, not BRAIN rules.
+alphas:
+  history_start: "2024-01-01"   # earliest dateCreated to search
+  window_cap: 1000           # max alphas per date window (deepest offset proven to work)
+  page_size: 100             # server maximum
+  workers: 3                 # pages of one window fetched in parallel (server allows 30 list requests/min)
+  recent_count: 50000        # newest N alphas, by dateCreated
+  min_sharpe: 1.0            # plus every alpha in full history with IS sharpe above this
+  include_submitted: true    # all ACTIVE / DECOMMISSIONED alphas regardless of the above
+  include_hidden: true
+
+# Datasets / data fields scope (Phase 3).
+datafields:
+  combos: all                # every instrument / region / delay / universe from settings options
+
+# Scope used by `vault discover` for the single dataset / datafield page.
+discover:
+  instrument_type: EQUITY
+  region: USA
+  delay: 1
+  universe: TOP3000
+  alphas_limit: 5
+  datafields_limit: 20

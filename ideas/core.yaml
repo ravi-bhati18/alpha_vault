@@ -1,0 +1,208 @@
+# Core idea library. Every *.yaml file in this folder is loaded; add files to add ideas.
+#
+# kind:
+#   probe   cheap first look at a new data field (few per field)
+#   expand  wider grid, only for fields where a probe showed signal
+#   refine  wraps or re-settings a promising alpha ({expr}); `fixes` lists the failing checks it targets
+#
+# Placeholders: {x} field atom (see config/agent.yaml `atoms`), {f} raw field id, {y} another field
+# of the same dataset, {expr} the parent expression, plus any name under `params`.
+# `$groups` in a param list is replaced by the group fields valid for the region.
+# Only operators present in your operators table are accepted; anything else is rejected at load.
+
+ideas:
+  # ---- probes: level, deviation from own history, short change, medium rank ----
+  - id: p_level
+    kind: probe
+    hypothesis: The cross-sectional level of the field itself orders future returns.
+    template: "{x}"
+  - id: p_zscore_252
+    kind: probe
+    hypothesis: A field far from its own one-year norm marks a state the market under-reacts to.
+    template: "ts_zscore({x}, 252)"
+  - id: p_delta_22
+    kind: probe
+    hypothesis: A one-month change in the field carries information before it is priced.
+    template: "ts_delta({x}, 22)"
+  - id: p_rank_66
+    kind: probe
+    hypothesis: Where the field sits in its own quarter range is more stable than the raw level.
+    template: "ts_rank({x}, 66)"
+
+  # ---- expand: time-series grid ----
+  - id: e_ts_rank
+    kind: expand
+    template: "ts_rank({x}, {d})"
+    params: {d: [22, 120, 252]}
+  - id: e_ts_zscore
+    kind: expand
+    template: "ts_zscore({x}, {d})"
+    params: {d: [22, 66, 120]}
+  - id: e_ts_delta
+    kind: expand
+    template: "ts_delta({x}, {d})"
+    params: {d: [5, 66, 120]}
+  - id: e_ts_av_diff
+    kind: expand
+    hypothesis: Distance from the moving average, robust to missing values.
+    template: "ts_av_diff({x}, {d})"
+    params: {d: [22, 66, 252]}
+  - id: e_ts_ir
+    kind: expand
+    hypothesis: A steady field (high mean relative to its noise) signals persistence.
+    template: "ts_ir({x}, {d})"
+    params: {d: [66, 252]}
+  - id: e_ts_quantile
+    kind: expand
+    template: "ts_quantile({x}, {d})"
+    params: {d: [66, 252]}
+  - id: e_ts_scale
+    kind: expand
+    template: "ts_scale({x}, {d})"
+    params: {d: [66, 252]}
+  - id: e_ts_std
+    kind: expand
+    hypothesis: Instability of the field itself is priced as risk or attention.
+    template: "ts_std_dev({x}, {d})"
+    params: {d: [22, 120]}
+  - id: e_change_recency
+    kind: expand
+    hypothesis: How long since the field last changed separates fresh information from stale.
+    template: "days_from_last_change({f})"
+    fields: {types: [MATRIX]}
+  - id: e_delta_norm
+    kind: expand
+    hypothesis: A change measured in units of the field's own volatility is comparable across stocks.
+    template: "ts_delta({x}, {d}) / ts_std_dev({x}, 252)"
+    params: {d: [22, 66]}
+  - id: e_group_rank
+    kind: expand
+    hypothesis: The field matters relative to peers in the same group, not the whole market.
+    template: "group_rank({x}, {g})"
+    params: {g: $groups}
+  - id: e_group_zscore_ts
+    kind: expand
+    template: "group_zscore(ts_zscore({x}, {d}), {g})"
+    params: {d: [66, 252], g: [industry, subindustry]}
+
+  # ---- expand: vector fields, other reductions than the mean ----
+  - id: e_vec_dispersion
+    kind: expand
+    hypothesis: Disagreement inside a vector field (analysts, news items) is itself a signal.
+    template: "ts_zscore(ts_backfill(vec_stddev({f}), 120), {d})"
+    params: {d: [66, 252]}
+    fields: {types: [VECTOR]}
+  - id: e_vec_count
+    kind: expand
+    hypothesis: The amount of coverage or events, not their content, proxies attention.
+    template: "ts_delta(ts_backfill(vec_count({f}), 120), {d})"
+    params: {d: [22, 66]}
+    fields: {types: [VECTOR]}
+  - id: e_vec_sum
+    kind: expand
+    template: "ts_rank(ts_backfill(vec_sum({f}), 120), {d})"
+    params: {d: [66, 252]}
+    fields: {types: [VECTOR]}
+
+  # ---- expand: two fields of the same dataset ----
+  - id: e_pair_ratio
+    kind: expand
+    hypothesis: The ratio of two related fields removes the size effect both share.
+    template: "ts_zscore({x} / {y}, {d})"
+    params: {d: [66, 252]}
+  - id: e_pair_resid
+    kind: expand
+    hypothesis: What one field says beyond a sibling field is the uncrowded part.
+    template: "regression_neut(ts_zscore({x}, 252), ts_zscore({y}, 252))"
+  - id: e_pair_corr
+    kind: expand
+    hypothesis: A break in the usual co-movement of two fields marks a regime change for the stock.
+    template: "ts_corr({x}, {y}, {d})"
+    params: {d: [66, 252]}
+
+  # ---- expand: interaction with price / size ----
+  - id: e_vs_cap
+    kind: expand
+    hypothesis: The field per unit of market value is the fundamental-style version of the signal.
+    template: "ts_rank({x} / cap, {d})"
+    params: {d: [66, 252]}
+    fields: {categories: [fundamental, analyst, model, other, earnings]}
+  - id: e_resid_returns
+    kind: expand
+    hypothesis: The part of the field's move not explained by the stock's own return is new information.
+    template: "regression_neut(ts_delta({x}, {d}), ts_delta(close, {d}))"
+    params: {d: [22, 66]}
+
+  # ---- refine: cross-sectional structure ----
+  - id: r_group_neut
+    kind: refine
+    template: "group_neutralize({expr}, {g})"
+    params: {g: $groups}
+    fixes: [LOW_SHARPE, LOW_SUB_UNIVERSE_SHARPE, LOW_FITNESS]
+  - id: r_group_rank
+    kind: refine
+    template: "group_rank({expr}, {g})"
+    params: {g: $groups}
+    fixes: [CONCENTRATED_WEIGHT, LOW_SHARPE]
+  - id: r_group_zscore
+    kind: refine
+    template: "group_zscore({expr}, {g})"
+    params: {g: [industry, subindustry]}
+    fixes: [LOW_SHARPE]
+  - id: r_cap_bucket_neut
+    kind: refine
+    hypothesis: Neutralising inside size buckets removes the size tilt that hurts sub-universe checks.
+    template: "group_neutralize({expr}, densify(bucket(rank(cap), range=\"0.1,1,0.1\")))"
+    fixes: [LOW_SUB_UNIVERSE_SHARPE, LOW_INVESTABILITY_CONSTRAINED_SHARPE]
+  - id: r_rank
+    kind: refine
+    template: "rank({expr})"
+    fixes: [CONCENTRATED_WEIGHT]
+  - id: r_winsorize
+    kind: refine
+    template: "winsorize({expr}, std=4)"
+    fixes: [CONCENTRATED_WEIGHT]
+  - id: r_vector_neut_ret
+    kind: refine
+    hypothesis: Removing the part explained by recent returns lowers correlation with momentum / reversal alphas.
+    template: "vector_neut({expr}, ts_delta(close, 22))"
+    fixes: [LOW_SHARPE]
+
+  # ---- refine: turnover and fitness ----
+  - id: r_decay_setting
+    kind: refine
+    template: "{expr}"
+    settings: {decay: [3, 6, 12, 25]}
+    fixes: [HIGH_TURNOVER, LOW_FITNESS]
+  - id: r_decay_linear
+    kind: refine
+    template: "ts_decay_linear({expr}, {d})"
+    params: {d: [5, 10, 20]}
+    fixes: [HIGH_TURNOVER, LOW_FITNESS]
+  - id: r_hump
+    kind: refine
+    template: "hump({expr}, hump=0.01)"
+    fixes: [HIGH_TURNOVER, LOW_FITNESS]
+  - id: r_target_tvr
+    kind: refine
+    hypothesis: You already use this operator often; tune the smoothing to a turnover target.
+    template: "ts_target_tvr_hump({expr}, lambda_min=0, lambda_max=1, target_tvr={t})"
+    params: {t: [0.1, 0.2]}
+    fixes: [HIGH_TURNOVER, LOW_FITNESS]
+  - id: r_trade_when_volume
+    kind: refine
+    hypothesis: Only update positions on above-average volume days, when the signal can actually be traded.
+    template: "trade_when(volume > adv20, {expr}, -1)"
+    fixes: [HIGH_TURNOVER, LOW_FITNESS]
+
+  # ---- refine: simulation settings ----
+  - id: r_neutralization
+    kind: refine
+    template: "{expr}"
+    settings: {neutralization: [MARKET, SECTOR, INDUSTRY, SUBINDUSTRY, STATISTICAL, CROWDING, FAST, SLOW, SLOW_AND_FAST, REVERSION_AND_MOMENTUM, COUNTRY]}
+    fixes: [LOW_SHARPE, LOW_FITNESS, LOW_SUB_UNIVERSE_SHARPE]
+  - id: r_truncation
+    kind: refine
+    template: "{expr}"
+    settings: {truncation: [0.01, 0.04]}
+    fixes: [CONCENTRATED_WEIGHT]

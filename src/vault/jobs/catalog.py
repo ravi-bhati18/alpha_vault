@@ -1,0 +1,363 @@
+"""Phase 3: datasets and data fields for every instrument / region / delay / universe combo.
+
+Data fields are paged per dataset with `dataset.id=`, because a plain combo query refuses offsets of
+10,000 and more (USA/D1/TOP3000 alone has ~91k fields). The server allows 30 data-field requests a
+minute and 50 fields a page, so the only way to be faster is to ask for less:
+
+- a dataset is downloaded for ONE universe of its region / delay; the other universes have the same
+  field list and are filled from that download (their own coverage and counts are kept);
+- a dataset is downloaded again only when its field count or update date changed (`--full` = all).
+
+A full refresh is about 11,400 requests instead of 35,600; a normal sync only the changed datasets.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+import re
+from bisect import bisect_left
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from vault import parsers
+from vault.client.brain import ApiError, RetryExhaustedError
+from vault.jobs.base import Job, Run, now_iso, save_cursor
+from vault.jobs.scope import Combo, combos
+from vault.jobs.sync import _stamp
+from vault.storage.db import Transaction, upsert
+
+logger = logging.getLogger(__name__)
+
+DATAFIELD_PAGE = 50          # server maximum (limit=100 -> "pagination limit too high")
+OFFSET_LIMIT = 10_000        # offsets at or above this are refused
+FIELD_TYPES = ("MATRIX", "VECTOR", "GROUP")
+DEFAULT_SECONDS_PER_REQUEST = 2.0  # data-fields: the server allows 30 requests a minute
+
+
+class _Scoped(Job):
+    """A run limited with --only keeps its own resume cursor, so the full sync's cursor is untouched."""
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        if ctx.only:
+            self.name = f"{type(self).name}:{ctx.only.upper()}"
+
+
+def _regions(job: Job) -> list[str] | None:
+    regions = job.ctx.settings.datafields.get("regions")
+    return list(regions) if regions else None
+
+
+class DatasetsJob(_Scoped):
+    name = "datasets"
+    KEY = ("dataset_id", "instrument_type", "region", "delay", "universe")
+
+    def plan(self) -> str:
+        if self.ctx.conn is None:
+            return "no database yet; run `vault sync settings` first"
+        n = len(combos(self.ctx.conn, _regions(self), self.ctx.only))
+        return f"{n} combos -> about {n} requests (one page each), roughly {math.ceil(n * 2 / 60)} min"
+
+    def execute(self, run: Run, cursor: dict[str, Any] | None) -> None:
+        all_combos = combos(self.conn, _regions(self), self.ctx.only)
+        start = int(cursor["next"]) if cursor else 0
+        for i in range(start, len(all_combos)):
+            combo = all_combos[i]
+            items = self._fetch_combo(run, combo)
+            now = now_iso()
+            with Transaction(self.conn):
+                for item in items:
+                    if isinstance(item, dict) and item.get("id"):
+                        upsert(self.conn, "datasets", _stamp(parsers.dataset_row(item, combo.columns()), now), self.KEY)
+                        run.rows_upserted += 1
+                save_cursor(self.conn, self.name, {"next": i + 1})
+            self.ctx.echo(f"  datasets {i + 1}/{len(all_combos)} {combo}: {len(items)}")
+            self.fetched(run, len(items))
+
+    def _fetch_combo(self, run: Run, combo: Combo) -> list[dict[str, Any]]:
+        try:
+            resp = self.ctx.client.get("/data-sets", combo.params())
+        except RetryExhaustedError:
+            raise
+        except ApiError as exc:
+            run.notes.append(f"{combo}: {exc}")
+            logger.warning("datasets %s skipped: %s", combo, exc)
+            return []
+        body = resp.json()
+        self.archive_page(run, body, resp)
+        items = list(body.get("results") or [])
+        count = int(body.get("count") or len(items))
+        # Seen so far: one response holds everything. Page anyway if the server ever says otherwise.
+        while len(items) < count:
+            try:
+                resp = self.ctx.client.get("/data-sets", {**combo.params(), "limit": DATAFIELD_PAGE, "offset": len(items)})
+            except RetryExhaustedError:
+                raise
+            except ApiError as exc:
+                run.notes.append(f"{combo}: datasets paging stopped at {len(items)}/{count}: {exc}")
+                break
+            body = resp.json()
+            self.archive_page(run, body, resp)
+            more = list(body.get("results") or [])
+            if not more:
+                break
+            items += more
+        return items
+
+
+# Never differ between universes: taken from whichever universe was downloaded.
+STATIC_COLUMNS = ("dataset_id", "dataset_name", "type", "description", "category_id", "subcategory_id", "date_created")
+# Can differ per universe: a row filled from another universe keeps its own, a new one is marked `stats_from`.
+STAT_COLUMNS = ("coverage", "date_coverage", "user_count", "alpha_count", "pyramid_multiplier", "themes_json")
+FIELD_KEY = ("field_id", "instrument_type", "region", "delay", "universe")
+
+
+def needs_sync(alias: str = "") -> str:
+    a = f"{alias}." if alias else ""
+    return (f"({a}fields_synced_count IS NULL OR {a}fields_synced_count != {a}field_count "
+            f"OR {a}fields_synced_updated IS NOT {a}date_updated)")
+
+
+@dataclass(frozen=True, order=True)
+class FieldTask:
+    region: str
+    delay: int
+    instrument_type: str
+    dataset_id: str
+    universe: str    # the universe that is downloaded
+    field_type: str  # '' = all types; set only when one dataset exceeds the offset limit
+    field_count: int = 0
+    copies: tuple[str, ...] = ()   # universes with the same field list, filled from this download
+
+    @property
+    def combo(self) -> Combo:
+        return Combo(self.instrument_type, self.region, self.delay, self.universe)
+
+    def key(self) -> list[Any]:
+        return [self.region, self.delay, self.instrument_type, self.dataset_id, self.universe, self.field_type]
+
+    def params(self, offset: int) -> dict[str, Any]:
+        p = {**self.combo.params(), "dataset.id": self.dataset_id, "limit": DATAFIELD_PAGE, "offset": offset}
+        if self.field_type:
+            p["type"] = self.field_type
+        return p
+
+
+def _width(universe: str) -> int:
+    digits = re.findall(r"\d+", universe)
+    return int(digits[-1]) if digits else 0
+
+
+def preferred_universes(conn: sqlite3.Connection) -> dict[tuple[str, int], str]:
+    """The universe the agent researches in each region / delay: that one gets the real download."""
+    try:
+        from vault.agent.settings import get_path, load_agent_config
+        targets = get_path(load_agent_config(conn), "scope.targets", []) or []
+        return {(str(t["region"]), int(t.get("delay", 1))): str(t["universe"])
+                for t in targets if isinstance(t, dict) and t.get("region") and t.get("universe")}
+    except Exception:   # no agent tables yet (a fresh vault): the widest universe is used
+        return {}
+
+
+def field_tasks(conn: sqlite3.Connection, regions: list[str] | None = None, only: str | None = None,
+                full: bool = False) -> list[FieldTask]:
+    """One task per dataset whose fields must be downloaded (every dataset with `full`)."""
+    allowed = set(combos(conn, regions, only))
+    prefer = preferred_universes(conn)
+    classes: dict[tuple, list[str]] = {}
+    for r in conn.execute("SELECT instrument_type, region, delay, universe, dataset_id, field_count, date_updated "
+                          f"FROM datasets WHERE field_count > 0 {'' if full else 'AND ' + needs_sync()}"):
+        if Combo(r["instrument_type"], r["region"], r["delay"], r["universe"]) in allowed:
+            classes.setdefault((r["region"], r["delay"], r["instrument_type"], r["dataset_id"], r["field_count"],
+                                r["date_updated"]), []).append(r["universe"])
+    tasks = []
+    for (region, delay, instrument, dataset_id, count, _), universes in classes.items():
+        want = prefer.get((region, delay))
+        ref = want if want in universes else min(universes, key=lambda u: (-_width(u), u))
+        copies = tuple(sorted(u for u in universes if u != ref))
+        types = FIELD_TYPES if count > OFFSET_LIMIT - DATAFIELD_PAGE else ("",)   # type filter: unverified
+        tasks += [FieldTask(region, delay, instrument, dataset_id, ref, t, count, copies) for t in types]
+    return sorted(tasks)
+
+
+def seconds_per_request(conn: sqlite3.Connection, jobs: tuple[str, ...] = ("datafields",),
+                        default: float = DEFAULT_SECONDS_PER_REQUEST) -> float:
+    """Measured from past runs of `jobs` when there are any, else a conservative default."""
+    marks = ", ".join("?" for _ in jobs)
+    row = conn.execute(
+        "SELECT SUM(requests), SUM((julianday(finished_at) - julianday(started_at)) * 86400) "
+        f"FROM extraction_runs WHERE job IN ({marks}) AND requests > 20 AND finished_at IS NOT NULL",
+        jobs,
+    ).fetchone()
+    if row and row[0] and row[1]:
+        return max(1.0, row[1] / row[0])
+    return default
+
+
+def describe_plan(conn: sqlite3.Connection, regions: list[str] | None, start_index: int = 0,
+                  only: str | None = None, full: bool = False) -> dict[str, Any]:
+    tasks = field_tasks(conn, regions, only, full)[start_index:]
+    pages = sum(max(1, math.ceil(t.field_count / DATAFIELD_PAGE)) for t in tasks)
+    groups = list({tuple(t.key()[:5]): t for t in tasks}.values())
+    return {"tasks": len(tasks), "fields": sum(t.field_count for t in groups),
+            "rows": sum(t.field_count * (1 + len(t.copies)) for t in groups), "requests": pages,
+            "combos": len({(t.region, t.delay, u) for t in tasks for u in (t.universe, *t.copies)}),
+            "seconds_per_request": DEFAULT_SECONDS_PER_REQUEST, "eta_hours": pages * DEFAULT_SECONDS_PER_REQUEST / 3600}
+
+
+def _duration(seconds: float) -> str:
+    return f"{seconds / 3600:.1f} h" if seconds >= 5400 else f"{max(1, round(seconds / 60))} min"
+
+
+class DatafieldsJob(_Scoped):
+    name = "datafields"
+    KEY = FIELD_KEY
+
+    def plan(self) -> str:
+        if self.ctx.conn is None:
+            return "no database yet; run `vault sync settings` and `vault sync datasets` first"
+        if not self.ctx.conn.execute("SELECT 1 FROM datasets LIMIT 1").fetchone():
+            return "datasets table is empty; run `vault sync datasets` first"
+        p = describe_plan(self.ctx.conn, _regions(self), only=self.ctx.only, full=self.ctx.full)
+        if not p["tasks"]:
+            return "nothing to download: no dataset changed since its fields were synced (`--full` downloads all)"
+        return (f"{p['tasks']:,} {'datasets' if self.ctx.full else 'changed datasets'}, {p['fields']:,} fields "
+                f"({p['rows']:,} rows over {p['combos']} combos) -> {p['requests']:,} requests at "
+                f"~{p['seconds_per_request']:.1f} s each = about {_duration(p['requests'] * p['seconds_per_request'])} "
+                "(resumable; no network used for this estimate)")
+
+    def execute(self, run: Run, cursor: dict[str, Any] | None) -> None:
+        if not self.conn.execute("SELECT 1 FROM datasets LIMIT 1").fetchone():
+            raise RuntimeError("datasets table is empty; run `vault sync datasets` first")
+        full = bool(self.ctx.full or (cursor or {}).get("full"))   # an interrupted full pass stays a full pass
+        if not full:
+            local = self._fill_from_siblings()
+            if local:
+                self.ctx.echo(f"datafields: {local:,} rows filled from a universe that is already synced (no requests)")
+        tasks = field_tasks(self.conn, _regions(self), self.ctx.only, full)
+        if not tasks:
+            self.ctx.echo("datafields: nothing to download, no dataset changed since its fields were synced")
+            return
+        index, offset = self._resume(tasks, cursor, full)
+        pages = [max(1, math.ceil(t.field_count / DATAFIELD_PAGE)) for t in tasks]
+        left = sum(pages[index:])
+        self.ctx.echo(f"datafields: {len(tasks) - index:,} datasets to download, {left:,} requests, "
+                      f"about {_duration(left * DEFAULT_SECONDS_PER_REQUEST)}")
+        started, first_page = datetime.now(), run.page
+
+        while index < len(tasks):
+            task = tasks[index]
+            items, count = self._page(run, task, offset)
+            offset += len(items or [])
+            finished = not items or offset >= count or offset >= OFFSET_LIMIT
+            if finished:
+                index, offset = index + 1, 0
+            left = sum(pages[index:])
+            rate = max(1.0, (datetime.now() - started).total_seconds() / max(run.page - first_page, 1))
+            progress = {"done": index, "total": len(tasks), "requests_left": left, "seconds_left": round(left * rate)}
+            next_cursor = ({"task": tasks[index].key(), "offset": offset, "full": full, "progress": progress}
+                           if index < len(tasks) else None)
+            now = now_iso()
+            with Transaction(self.conn):
+                for row in items or []:
+                    # stats_synced_at: this row's own Alphas / users / coverage were downloaded now (the agent
+                    # trusts "Alphas = 0" only from that; last_synced_at also moves on a copy from another universe)
+                    upsert(self.conn, "datafields", {**_stamp(row, now), "stats_from": None, "stats_synced_at": now}, self.KEY)
+                    for universe in task.copies:
+                        _upsert_copy(self.conn, row, universe, task.universe, now)
+                    run.rows_upserted += 1 + len(task.copies)
+                if finished and (index == len(tasks) or tasks[index].key()[:5] != task.key()[:5]):
+                    _mark_synced(self.conn, task, now)
+                save_cursor(self.conn, self.name, next_cursor)
+            if finished and (index % 25 == 0 or index == len(tasks)):
+                self.ctx.echo(f"  datafields {index}/{len(tasks)} datasets, {run.rows_fetched + len(items or []):,} fields, "
+                              + (f"about {_duration(left * rate)} left" if left else "done"))
+            self.fetched(run, len(items or []))
+
+    @staticmethod
+    def _resume(tasks: list[FieldTask], cursor: dict[str, Any] | None, full: bool) -> tuple[int, int]:
+        """Where to continue. A normal run lists only what is still missing, so it starts at the top;
+        a full pass lists everything and skips to the saved place."""
+        saved = (cursor or {}).get("task")
+        if not isinstance(saved, list) or len(saved) != 6:
+            return 0, 0
+        keys = [t.key() for t in tasks]
+        if saved not in keys:
+            return (bisect_left(keys, saved), 0) if full else (0, 0)
+        index = keys.index(saved)
+        if full or all(k[:5] == saved[:5] for k in keys[:index]):
+            return index, int(cursor.get("offset", 0))
+        return 0, 0
+
+    def _fill_from_siblings(self) -> int:
+        """A universe whose dataset was never synced, next to a universe that is in sync with the same field
+        count and update date (a universe new to my account): filled from the local rows, no request."""
+        rows = self.conn.execute(
+            f"""SELECT p.instrument_type, p.region, p.delay, p.universe, p.dataset_id, MIN(s.universe) AS source
+                FROM datasets p JOIN datasets s ON s.dataset_id = p.dataset_id AND s.instrument_type = p.instrument_type
+                     AND s.region = p.region AND s.delay = p.delay AND s.universe != p.universe
+                     AND s.field_count = p.field_count AND s.date_updated IS p.date_updated AND NOT {needs_sync('s')}
+                WHERE p.field_count > 0 AND {needs_sync('p')}
+                GROUP BY 1, 2, 3, 4, 5""").fetchall()
+        allowed = set(combos(self.conn, _regions(self), self.ctx.only))
+        static, stats = ", ".join(STATIC_COLUMNS), ", ".join(STAT_COLUMNS)
+        filled = 0
+        for r in rows:
+            if Combo(r["instrument_type"], r["region"], r["delay"], r["universe"]) not in allowed:
+                continue
+            now = now_iso()
+            where = (r["dataset_id"], r["instrument_type"], r["region"], r["delay"])
+            with Transaction(self.conn):
+                filled += self.conn.execute(
+                    f"""INSERT INTO datafields (field_id, instrument_type, region, delay, universe, {static}, {stats},
+                                                raw_ref, stats_from, first_seen_at, last_synced_at)
+                        SELECT field_id, instrument_type, region, delay, ?, {static}, {stats}, raw_ref,
+                               COALESCE(stats_from, universe), ?, ?
+                        FROM datafields WHERE dataset_id = ? AND instrument_type = ? AND region = ? AND delay = ? AND universe = ?
+                        ON CONFLICT ({', '.join(FIELD_KEY)}) DO UPDATE SET
+                            {', '.join(f'{c} = excluded.{c}' for c in STATIC_COLUMNS)}, last_synced_at = excluded.last_synced_at""",
+                    (r["universe"], now, now, *where, r["source"])).rowcount
+                self.conn.execute(
+                    "UPDATE datasets SET fields_synced_count = field_count, fields_synced_updated = date_updated, "
+                    "fields_synced_at = ? WHERE dataset_id = ? AND instrument_type = ? AND region = ? AND delay = ? AND universe = ?",
+                    (now, *where, r["universe"]))
+        return filled
+
+    def _page(self, run: Run, task: FieldTask, offset: int) -> tuple[list[dict[str, Any]] | None, int]:
+        try:
+            resp = self.ctx.client.get("/data-fields", task.params(offset))
+        except RetryExhaustedError:
+            raise
+        except ApiError as exc:
+            run.notes.append(f"{task.combo} {task.dataset_id} offset {offset}: {exc}")
+            logger.warning("datafields %s %s offset %d skipped: %s", task.combo, task.dataset_id, offset, exc)
+            return None, 0
+        body = resp.json()
+        raw_rel = self.archive_page(run, body, resp)
+        results = list(body.get("results") or [])
+        rows = [parsers.datafield_row(f, task.combo.columns(), f"{raw_rel}#{i}")
+                for i, f in enumerate(results) if isinstance(f, dict) and f.get("id")]
+        return rows, int(body.get("count") or 0)
+
+
+def _upsert_copy(conn: sqlite3.Connection, row: dict[str, Any], universe: str, source: str, now: str) -> None:
+    """The same field in another universe. A new row takes the downloaded values and says whose statistics
+    they are; an existing row only gets the columns that never differ and keeps its own statistics."""
+    copy = {**row, "universe": universe, "stats_from": source, "first_seen_at": now, "last_synced_at": now}
+    cols = list(copy)
+    conn.execute(
+        f"INSERT INTO datafields ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)}) "
+        f"ON CONFLICT ({', '.join(FIELD_KEY)}) DO UPDATE SET "
+        + ", ".join(f"{c} = excluded.{c}" for c in STATIC_COLUMNS) + ", last_synced_at = excluded.last_synced_at",
+        [copy[c] for c in cols])
+
+
+def _mark_synced(conn: sqlite3.Connection, task: FieldTask, now: str) -> None:
+    universes = (task.universe, *task.copies)
+    conn.execute(
+        "UPDATE datasets SET fields_synced_count = field_count, fields_synced_updated = date_updated, fields_synced_at = ? "
+        f"WHERE dataset_id = ? AND instrument_type = ? AND region = ? AND delay = ? AND universe IN ({', '.join('?' for _ in universes)})",
+        (now, task.dataset_id, task.instrument_type, task.region, task.delay, *universes))

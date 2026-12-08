@@ -1,0 +1,42 @@
+# My submission criteria and research targets.
+# TODO(owner): fill these in yourself. The vault never invents BRAIN rules or thresholds.
+
+submission_criteria:
+  # min_sharpe: TODO
+  # min_fitness: TODO
+  # turnover_range: [TODO, TODO]
+  # max_self_correlation: TODO
+  # max_prod_correlation: TODO
+
+targets:
+  # diversity goals per region / delay / data category: TODO
+
+# Self-correlation bar the regular agent uses for its "ready" verdict (GET /alphas/<id>/correlations/self,
+# highest correlation with your submitted alphas). 0.7 is the SELF_CORRELATION limit BRAIN's check showed
+# in this vault's earlier runs. TODO(owner): confirm. Delete it and finalists stay "unverified".
+self_correlation_max: 0.7
+# Production correlation bar, same source and same TODO(owner): confirm.
+prod_correlation_max: 0.7
+
+# Copied from the BRAIN Learn page "Power Pool Alphas" (getting-started-power-pool-alphas, synced
+# 2026-11-18 with `vault sync docs`). TODO(owner): confirm; these are the platform's numbers, not mine.
+power_pool:
+  min_sharpe: 1.0
+  max_operators: 8                         # including repeats
+  operators_not_counted: [ts_backfill, group_backfill]
+  max_fields: 3                            # unique data fields, grouping fields excluded
+  grouping_fields: [country, industry, subindustry, currency, market, sector, exchange]
+  max_power_pool_correlation: 0.5
+  description_min_chars: 100               # Idea / Rationale for data used / Rationale for operators used
+
+# Copied from the SPC FAQ (support.worldquantbrain.com, "Systematic Prediction Challenge - SPC 2026": What do I
+# need to submit?, What is the eligibility criteria?, What is the segment coverage requirement?), read
+# 2026-12-01. TODO(owner): confirm; these are the platform's numbers, not mine. Used by the dashboard's SPC tab.
+spc:
+  max_prompt_chars: 10000              # prompt text
+  max_active_prompts: 50               # non-zero weight, per consultant
+  min_instruments: 500                 # stipend eligibility: number of instruments covered > 500
+  min_segments: 5                      # segments covered across all prompts > 5 (3 regions + 11 sectors)
+  max_prompts_per_instrument: 20       # max number of prompts covering an instrument <= 20
+  segment_share: 0.10                  # a prompt counts for a segment with at least 10 % of its instruments there
+  recommended_positions: 50            # "around 50 equities per prompt"

@@ -1,0 +1,595 @@
+# Alpha agent settings. Everything here can also be changed from the dashboard (Settings tab);
+# dashboard changes are stored in the database and override this file.
+#
+# The numbers under `search` and `finalize` are search preferences of this agent, not BRAIN rules.
+# Whether an alpha passes is always decided by the platform's own checks on that alpha.
+
+# research  = an LLM plans hypotheses from field meaning and your evidence, reviews results, keeps lessons
+# templates = the earlier template search (no LLM); kept as a fallback, off by default
+mode: research
+
+research:
+  max_llm_calls_per_day: 120      # answered calls over all providers; a session costs about 2-3
+  offline_fallback: true          # no provider reachable -> plan from knowledge/playbook.yaml, review by rules
+  offline_after_seconds: 300      # ...but only when the outage is longer than this (a spent quota, no key)
+  # LLM providers, tried in this order. When one is out of quota or fails it rests and the next
+  # one answers. Keys go in .env (git-ignored), never here. `vault llm status --test` checks them.
+  #   models: auto = pick the best model the service lists for your key (see `vault llm models <name>`)
+  #   share_track_record: also send examples of YOUR alpha expressions (off for third parties)
+  #   max_calls_per_day: optional cap for one provider
+  providers:
+    - {name: claude, type: claude_cli, max_calls_per_day: 40}     # your Claude plan, via the Claude CLI
+    - {name: gemini}                                              # GEMINI_API_KEY      free: aistudio.google.com/apikey
+    - {name: groq}                                                # GROQ_API_KEY        free: console.groq.com/keys
+    - {name: openrouter}                                          # OPENROUTER_API_KEY  free models: openrouter.ai/keys
+    - {name: cerebras}                                            # CEREBRAS_API_KEY    free: cloud.cerebras.ai
+    # - {name: ollama}                                            # local models, no key: ollama.com
+    # - {name: mine, base_url: "https://host/v1", key_env: MY_KEY, models: {default: model-id}}
+  hypotheses_per_session: 6
+  expressions_per_hypothesis: 5
+  follow_ups_per_hypothesis: 4
+  max_rounds: 2                   # plan, then at most one round of targeted follow-ups
+  max_open_sessions: 4            # sessions being simulated at the same time
+  sessions_per_dataset_per_day: 1 # breadth first: come back to a dataset on a later day
+  revisits_per_day: 2             # ...unless every dataset in the focus was studied: then up to 2 more visits a day
+  # Not the same dataset again and again (measured 16 Nov - 3 Dec: the same datasets came back 5-7 times in 2-5 days).
+  revisit_backoff: true           # after each session without a confirmed hypothesis a dataset waits twice as long:
+  revisit_max_days: 14            # 1, 2, 4, 8 ... days, at most this. A confirmed hypothesis or a new explorer signal lifts it.
+  rotate_fields: true             # a later visit sees other fields: tried-without-signal fields and dull name families are left out
+  lead_weight: 0.5                # dataset ranking: x(1 + 0.5 * score) where the explorer found a signal no session has seen
+  theme_weight: 0.25              # dataset ranking: x(1 + 0.25 * (theme multiplier - 1)) for datasets in an active theme
+  docs_passages: 3                # BRAIN Learn passages (vault sync docs) added to each plan prompt
+  fields_shown: 120               # usable fields of the dataset shown to the researcher
+  max_share_per_dataset: 0.12     # of the daily quota
+  max_share_per_category: 0.4
+  triage_batch: 40
+  plan_model: sonnet              # Claude only: sonnet | opus | haiku (Claude Code model aliases)
+  review_model: sonnet
+  triage_model: haiku
+  timeout_seconds: 600
+  cli_path: ""                    # empty = find the Claude CLI automatically
+
+quota:
+  simulations_per_day: 5000       # my own cap for the agent (lower it to keep simulations for work by hand)
+  day_utc_offset_hours: -5        # the quota day follows US Eastern time, like BRAIN timestamps
+  # What counts (Learn page "Understanding simulation limits"): successful simulations, children of a
+  # multi-simulation included. So the agent counts finished + running ones. Until 3 Dec 2026 it also counted
+  # failed ones and retries, and stopped 700-1,100 short of the limit on a full day. true = that old count.
+  count_failed: false
+  # POST /simulations answers with X-Ratelimit-Limit / -Remaining / -Reset (same Learn page). When a response
+  # carries them, the agent follows the platform's own remaining number (never above my cap).
+  header_max_age_minutes: 45      # ...for this long after the last such response
+  # BRAIN announcement 2026-11-17: a simulation using ONLY fields with Alphas = 0 (plus currency, country,
+  # exchange, sector, industry, subindustry, market, split, adjfactor) does not count toward the 5,000.
+  free_unused_fields: true
+  free_list_since: "2026-11-17"   # the list was made on this day
+  free_list_locked_until: "2026-12-06"   # "locked through 6 Dec ... may change with the next Theme": until then every
+                                  # download since free_list_since is trusted, afterwards only a recent one:
+  free_max_age_days: 7            # after the lock, "Alphas = 0" is trusted from a data-field download this recent
+  free_auto_refresh: true         # download a universe's data fields again in the background when they are too old
+  free_refresh_gap_hours: 3       # at most one such download every 3 hours (one universe at a time)
+  free_refresh_retry_hours: 6     # and the same universe not more often than this (a download that could not run
+                                  # because the login had expired is tried again then)
+  free_max_per_day: 5000          # safety cap on free simulations per day
+  # Is "free" really free? Checked against the platform's own count: if it grows by more than the counted
+  # simulations explain while free ones run, free simulations stop in that universe and a warning is written.
+  free_unverified_per_day: 1000   # per universe, until the platform's count has confirmed it there (valid 7 days)
+  free_checked_by_me: false       # true = I compared the simulation counter on the platform before and after free
+                                  # simulations myself: no cap above, and the explorer may scout sibling universes
+  free_verify_window_minutes: 30
+  free_verify_min: 12             # free simulations needed inside the window before anything is concluded
+  free_suspend_hours: 12          # first stop after "counted"; twice as long each further time
+
+simulation:
+  max_concurrent: 8               # slots in use at once. Announcement 2026-11-17: "up to 8 concurrent simulations, with
+                                  # GLB Alphas taking 2 slots". Lowered by itself on HTTP 429 and tried one higher
+                                  # again every 10 minutes (it used to stay at 2-4 for the rest of a run).
+  slot_weights: {GLB: 2}          # slots one multi-simulation takes, per region (same announcement)
+  batch_size: 10                  # alphas per multi-simulation (BRAIN allows 2..10)
+  max_batch_retries: 3            # a batch that fails as a whole is retried in halves (10 -> 5 -> 2 -> 1)
+  requests_per_second: 2
+  requests_per_minute: 110
+  poll_seconds: 6                 # shortest gap between two progress polls of one simulation
+  timeout_minutes: 60             # give up on a simulation that never finishes
+  settings_from_history: true     # start from the settings you use most in each region
+  neutralizations: []             # the only neutralizations the agent may simulate with (dashboard: Research tab).
+                                  # [] = no restriction. A candidate with another one gets the selected one used least.
+  default_settings:               # used where your history has nothing
+    instrumentType: EQUITY
+    decay: 0
+    neutralization: SUBINDUSTRY
+    truncation: 0.08
+    pasteurization: "ON"
+    unitHandling: VERIFY
+    nanHandling: "ON"
+    maxTrade: "OFF"
+    testPeriod: P2Y
+    language: FASTEXPR
+    visualization: false
+
+# Region playbooks: research rules for one region, in knowledge/regions/<REGION>.yaml (docs/agent.md).
+# ASI = the community guide "Getting Started with ASI/D1 Power Pool": baseline settings, ranking within the
+# country, Power Pool limits, the verified datasets, the Robust Universe / Japan gates and their fixes.
+playbooks:
+  enabled: true
+  regions: [ASI]
+  max_trade: true                 # daily position-change control in these regions: true = ON (the guide's baseline),
+                                  # false = OFF. Dashboard: Settings tab. Queued simulations with the other value are cancelled.
+  guide_share: 0.5                # of each lane fill in such a region: the guide's own templates on verified fields
+
+scope:                            # the research focus; the dashboard's Research tab edits targets and categories
+  targets: auto                   # auto = the region/delay/universe combos where you have most alphas
+  auto_top_n: 4                   # or a list: [{region: USA, delay: 1, universe: TOP3000}, ...]
+                                  # a list entry may add test_universes: [TOP1000, TOP500] = my testing universes:
+                                  # every alpha that passes in the primary universe is simulated again, unchanged,
+                                  # in each of them (docs/agent.md, "Primary and testing universes")
+  universe_backfill: 200          # at most this many such tests are queued at once for good alphas I already have
+  field_types: [MATRIX, VECTOR]
+  min_field_coverage: 0.5
+  skip_fields_i_used: true        # fields already in your own alphas correlate with them: skip
+  exclude_datasets: []
+  include_categories: []          # empty = all (model, analyst, fundamental, pv, option, news, ...)
+  exclude_categories: []
+  groups: [subindustry, industry, sector, market]
+  country_group_regions: [GLB, EUR, ASI, AMR]   # regions where `country` is also a group
+
+atoms:                            # how a raw data field becomes {x} inside a template
+  MATRIX: "ts_backfill({f}, 120)"
+  VECTOR: "ts_backfill(vec_avg({f}), 120)"
+
+# The AI team: LLM roles that work in parallel in worker threads and never hold a simulation slot up
+# (docs/agent.md, "AI team, retrieval and value"). Everything they propose passes the same gates as any candidate.
+team:
+  enabled: true                   # false = the agent works exactly as before
+  max_llm_calls_per_day: 150      # scout, smith and coach together (the research lane has its own number)
+  spread_providers: true          # each role starts at another provider of the list: several free tiers answer at once
+  call_timeout_seconds: 900       # a call without an answer after this long is given up; the role asks again later
+  scout:                          # reads descriptions of untouched fields: which carry a signal, which form fits
+    enabled: true
+    every_seconds: 240
+    fields_per_call: 60
+    fields_per_dataset: 6         # one per name family, categories in turn: the fields the explorer reaches next
+    follow: 0.3                   # share of first looks that go to the field the scout rated highest in the category
+  smith:                          # writes new first-look forms; a form is on trial until it has earned its place
+    enabled: true
+    every_seconds: 3600
+    max_trial: 6                  # forms on trial at one time
+    trial_looks: 25               # first looks before a form is kept or retired
+    trial_share: 0.15             # share of first looks that use a form on trial
+    keep_ratio: 1.0               # kept when it finds signals at least this often, relative to the built-in forms
+    max_operators: 5
+    papers: 3                     # abstracts from the reader shown to the smith
+  coach:                          # single changes for alphas that came close (a check failing), all regions
+    enabled: true
+    every_seconds: 300
+    alphas_per_call: 4
+    variants: 3
+    per_day: 150                  # coached variants a day (the calmer variants of thin alphas included)
+    min_sharpe: 1.0
+    window_hours: 48
+    share_research: true          # research-lane formulas (written by an LLM) may be shown to any provider, as the
+                                  # research lane itself does; false = only to a provider marked "sees my alphas"
+  reader:                         # abstracts from free literature APIs (arXiv, OpenAlex); only the topic below is sent
+    enabled: true
+    every_hours: 6
+    per_topic: 8
+    sources: [arxiv, openalex]
+    topics:
+      - earnings announcement drift analyst revision
+      - short interest lending fee stock returns
+      - option implied volatility skew stock returns
+      - news sentiment cross section returns
+      - supply chain customer momentum
+      - intangible assets profitability anomaly
+      - order imbalance liquidity return predictability
+      - machine learning cross section equity factors
+  rag:                            # retrieval: forms that worked on fields with similar descriptions (data/rag.db, rebuilt by itself)
+    enabled: true
+    follow: 0.6                   # share of first looks that take the form similar fields did best with
+
+quality:                          # value beyond the Sharpe: margin and turnover. My own rule, not a BRAIN rule.
+  enabled: true
+  high_turnover: auto             # auto = the turnover 90 % of my submitted alphas stay under; or a number (0.3 = 30 %)
+  low_margin_bps: auto            # auto = the margin 75 % of my submitted alphas reach; or a number in basis points
+  turnover_quantile: 0.9
+  margin_quantile: 0.25
+  min_alphas: 30                  # submitted alphas needed before "auto" gives a limit (fewer: no rule)
+  block_thin: true                # high turnover AND low margin ("thin"): not a finalist
+  coach_variants: 3               # turnover-lowering variants tried for a thin alpha (longer decay, smoothing, hump); 0 = none
+  coach_per_day: 150
+  margin_tie: 0.1                 # finalists of one field within 10 % of the best Sharpe: the higher margin wins; 0 = off
+
+search:
+  flip_min_sharpe: 1.0            # a result with Sharpe at or below -1.0 is simulated once more with the sign turned; 0 = off
+  flip_backlog_per_day: 200       # earlier such results (before 2026-12-04) get their turn, strongest first, this many a day
+  explore_share: 0.45             # share of batches reserved for probing new fields
+  fields_per_pull: 5              # new fields taken from a dataset each time it is chosen
+  expand_min_score: 0.45          # a probe at or above this (either sign) earns the full template grid
+  expand_max_per_field: 14
+  refine_min_score: 0.7           # candidates at or above this get repair / improvement variants
+  max_refine_rounds: 2
+  max_variants_per_parent: 10
+  novelty_bonus: 0.6              # extra weight for datasets you have never used in that region
+  max_operators: 14               # complexity cap: simpler alphas generalise better
+
+# Lanes: how the daily budget is filled. The LLM research lane is limited by LLM calls; the style
+# lane fills the rest with YOUR best patterns on fields new to your book, ordered by the scoring
+# model; confirmed hypotheses are re-tested on sibling fields (expand lane).
+properties:                       # set on every alpha the agent simulates (PATCH /alphas/<id>, tags + description only)
+  enabled: true
+  tags: [alpha_vault]
+  description: true               # Idea / Rationale for data used / Rationale for operators used, no LLM call
+  scope: all                      # all | good (skip weak results and robustness neighbours)
+  per_loop: 2                     # PATCH requests per agent loop
+  # Extra tag for an alpha that passed its region's gates, read from the simulation's own checks. The first rule an
+  # alpha meets gives the tag: Sharpe above min_sharpe and every gate named (robust = Robust Universe Sharpe and
+  # returns, japan = Japan Sharpe, investability) present and not failed. Alphas simulated earlier get it added
+  # (their other tags and their description are left as they are). Tag names and limits are mine.
+  gate_tags:
+    - {tag: ASI_PASS, region: ASI, min_sharpe: 1.0, gates: [robust, japan]}
+    - {tag: ASI_ROBUST, region: ASI, min_sharpe: 1.0, gates: [robust]}       # robust universe passed, Japan did not
+
+themes:                           # active themes come from the datasets sync; requirements from the announcements
+  apply: true
+  share: 0.7                      # share of candidates on a theme dataset simulated with the theme's settings
+  rules:
+    - match: "Risk Handled"       # "GLB/D1 Risk Handled Theme", announced 2026-11-06, Nov 9 - Dec 6
+      neutralizations: [FAST, CROWDING]
+      until: "2026-12-06"
+      requirement: "GLB delay-1 alphas simulated with Fast or Crowding risk neutralization (2x; 3x for single-dataset alphas using a field not yet used in alphas)"
+
+lanes:
+  free_bonus: 5                   # style priority bonus for fields with 0 alphas (free to simulate)
+  style: true
+  research_share: 0.35            # of the quota, pro rata to the hours left in the day, kept for research
+  style_batch: 60                 # style candidates queued per fill
+  style_patterns_per_field: 3     # different pattern families tried on one field
+  style_max_tries_per_field: 6    # ever, per field and target
+  style_fields_per_fill: 40
+  style_per_dataset_per_fill: 9
+  style_min_predicted: 0.03       # skip candidates the scoring model rates below this
+  style_max_operators: 16
+  style_patterns: 300             # best patterns considered (one data field each)
+  expand_per_hypothesis: 8        # sibling-field tests per confirmed hypothesis (was 25: it circled one dataset)
+  nugget: true                    # curated templates x data nuggets (knowledge/templates.yaml), least-used choices first
+  nugget_share: 0.4               # of each fill; the rest goes to the style lane
+  nugget_blend_share: 0.25        # combinations that blend nuggets from two different data categories
+  nugget_decays: [0, 2, 4, 8]
+  nugget_steer: 1.0               # how much results steer which template / nugget form is drawn: weight = (its hit rate /
+                                  # the lane's hit rate) ^ steer; 0 = least-used only. New ones start at the average.
+  nugget_hit_score: 0.45          # a simulation counts as a hit from this |score|
+  nugget_max_failures: 3          # a template that failed this often on BRAIN and never worked is switched off
+
+# Explorer lane (src/vault/agent/explorer.py): first looks at data fields nobody tried, one name family at a
+# time, with the form from the research playbook that fits the kind of data. It is the lane that never runs
+# dry. Measured 3 Dec 2026: 2,849 of 467,692 field / region / delay combinations had ever been simulated.
+explorer:
+  enabled: true
+  paid_share: 0.25                # of my daily cap, guaranteed to counted first looks (pro rata to the day so far);
+                                  # beyond that the explorer only fills what the other lanes leave empty
+  boost_priority: 65              # priority of that guaranteed share (style lane: 40-80, research: 80, plain first look: 30)
+  batch: 60                       # first looks queued per top-up
+  hit_score: 0.45                 # |score| from which a first look counts as a signal (score = sharpe and fitness
+                                  # against the platform's own limits; a search preference, not a BRAIN rule)
+  family_tries: 2                 # members of a name family tried before the family is called dull
+  family_expand: 4                # ...and after one of them showed a signal (a family that keeps paying is followed on)
+  family_keep_rate: 0.34
+  per_dataset_per_fill: 4         # spread: at most this many first looks per dataset in one top-up
+  known_after: 3                  # a field I simulated this often by hand needs no first look
+  never_dry: true                 # when every family had its tries: the remaining members, one by one
+  follow_negative: true           # a strongly negative first look: also try the opposite sign (the overfitting guard
+                                  # counts every try on the dataset; false = a wrong sign only refutes the form)
+  variants_on_hit: 2              # other forms tried on a field whose first look showed a signal
+  signal_boost: 1.5               # style lane: fields with an explorer signal are ranked this much higher
+  paid_scope: focus               # counted first looks: only the data categories in my research focus
+  free_scope: all                 # free first looks: every category (they cost nothing); focus = as above
+  min_field_coverage: 0.5
+  # Scouting: a field with alphas in my universe often has none in a sibling universe of the same region,
+  # where a first look is free. A signal there is confirmed in my own universe (a counted simulation).
+  scout: true                     # true = only after the platform's count confirmed that free simulations are free
+  scout_universes: auto           # auto = my testing universes first, then the region's other universes; or a list
+  scout_max: 3
+  confirm_scout_hits: true
+  pool_minutes: 180               # how long the list of usable fields of a target is kept in memory
+
+# Scheduler (src/vault/agent/scheduler.py): which work gets a simulation slot.
+scheduler:
+  enabled: true
+  paid_finish_by: 0.75            # aim to use the daily limit up within this share of the time left today
+                                  # (the margin is for an expired login or an outage later in the day)
+  min_paid_share: 0.5             # of the slots, for counted work while there is some and limit left
+  min_free_slots: 1               # when counted work is on pace, at least this many slots run free simulations
+  default_sims_per_slot_hour: 40  # used until one slot's real throughput is measured (last 6 hours)
+  rate_window_hours: 6
+  low_water_batches: 3            # the counted queue is topped up below batch_size x slots x this
+  free_queue_batches: 2           # free first looks kept ready: batch_size x slots x this
+  top_up_seconds: 20
+
+# Error analyst (src/vault/agent/analyst.py). Static rules: what the platform rejects for certain (a vec_
+# operator on a matrix field: 665 simulations, none succeeded). Learned rules: a field, a dataset's vector
+# fields or an operator on a dataset that kept failing here.
+# Evidence: a multi-simulation that fails as a whole gives every alpha in it the same error, so it counts as
+# ONE failure shared by its members (1/n each). A failure counts in full when the alpha ran alone or when
+# other alphas of its batch finished (measured: the 431 "too much resource" failures of November were 68 batches).
+analyst:
+  enabled: true
+  window_days: 30                 # failures this recent are read
+  refresh_minutes: 15
+  field_min_failures: 2           # a field with this much failure evidence (see above) that never finished a
+                                  # simulation is left alone
+  min_tries: 8                    # a dataset's vector fields / an operator on a dataset: at least this many tries ...
+  block_rate: 0.5                 # ... of which this share failed for lack of resources or without a message ...
+  lift: 2.0                       # ... and (operators) at least this many times the rate of the rest of the dataset
+  retry_transient: true           # lost / cancelled by the platform / "try again": one more try, alone
+
+# Idea memory (src/vault/agent/memory.py): the same idea is not tested again with another window.
+memory:
+  enabled: true
+  weak_score: 0.3                 # an idea that finished below this |score| is remembered as dull for its settings
+
+# Diversity gate (src/vault/agent/diversity.py): asked before any candidate is queued.
+diversity:
+  enabled: true
+  max_share_per_shape: 0.03       # one expression shape (fields -> F, numbers -> N) per day, of the quota
+  max_sims_per_field: 8           # style / expand / nugget simulations per field and target, ever
+  stop_after_hit: true            # a field that produced a finalist gets no further variants
+  max_share_per_dataset: 0.05     # one dataset per day, of the quota (every lane)
+  # Every lane, counted on every data field an expression uses (3 Dec: one field was in 189 simulations of a day):
+  max_sims_per_field_per_day: 12  # simulations with one data field per day and target; 0 = no cap
+  max_sims_per_field_ever: 40     # ... and ever (tests of finalists are not counted); 0 = no cap
+
+# Your research style, learned from your alphas (`vault style build`, or automatically when stale).
+style:
+  good_score: 1.0                 # the bar the model learns: min(sharpe / limit, fitness / limit)
+  min_pattern_alphas: 5           # a pattern needs this many recent alphas before the style lane uses it
+  recent_count: 50000             # rates use only your newest N alphas (synced completely; older ones are filtered)
+  rebuild_when_stale: true
+  epochs: 3
+
+# Learning loop: once a day the agent starts `vault learn` in the background (sync your newest and
+# submitted alphas, re-analyse, rebuild your style). Out-of-sample results of alphas you submitted
+# from the agent then support or contradict the lessons of the session that found them.
+feedback:
+  daily_learn: true
+  every_hours: 24
+  os_kept_good: 0.5               # kept at least half of its in-sample Sharpe out of sample: lessons supported
+  os_kept_bad: 0.1                # kept less than this: lessons contradicted
+
+# Overfitting guard: what a finalist must survive before correlation screening. In-sample numbers
+# are what the search optimises; these checks ask whether the result is likely to hold out of sample.
+# Preferences of this agent, not BRAIN rules. Defaults follow your own submitted alphas: those with
+# test/train sharpe below 0.4 kept about half as much of their Sharpe out of sample as the rest.
+guard:
+  enabled: true
+  min_test_sharpe: 0.5            # sharpe on the hidden test period (last part of the simulation)
+  min_test_train_ratio: 0.4       # test-period sharpe as a share of the train sharpe
+  min_deflated_sharpe_prob: 0.95  # luck test: sharpe versus the best of N tries with no edge (N = tries on that dataset)
+  min_supporting_variants: 2      # implementations of a hypothesis that must show the effect
+  support_min_score: 0.5
+  neighbours: 3                   # extra simulations per finalist: windows x0.7, x1.4, decay shifted
+  neighbour_keep: 0.7             # median neighbour sharpe as a share of the finalist's
+  universe_checks: true           # 1-2 more simulations per finalist: next smaller and next wider universe (TOP<n> only)
+  sub_universe_factor: 0.75       # sub-universe sharpe must reach factor * sqrt(sub size / universe size) * sharpe
+                                  # (the formula of BRAIN's sub-universe test, from its Learn page)
+  super_universe_keep: 0.5        # wider-universe sharpe as a share of the finalist's (my preference, not a BRAIN rule)
+  test_universe_keep: 0.5         # a testing universe I ticked whose size the name does not tell (MINVOL1M, TOPSP500,
+                                  # ILLIQUID_...): share of the sharpe it must keep (my preference, not a BRAIN rule)
+  min_positive_year_share: 0.6    # from the finalist's daily PnL
+  max_top_year_share: 0.5         # no single year may carry more than this share of the profit
+  min_expected_retention: 0.3     # expected OS / IS sharpe ratio, estimated from your submitted alphas
+  max_operators: 10               # research mode: simpler expressions have fewer ways to fit noise
+
+# Robustness check (docs/robustness.md; dashboard tab "Robustness check"). The last look at an alpha before I
+# submit it by hand: stress tests, a verdict by the limits below, then the final verdict of an LLM that may be
+# more careful than the rules, never less. The agent never submits.
+# The tests and numbers come from three BRAIN community posts (guidance, not BRAIN rules):
+#   [RT] "Robustness Test"   [ST] "Before You Submit: Five Stress Tests..."   [KM] "Key Metrics and Tips..."
+# "mine" = the post gives no number; a starting value of this agent. Change it before a check runs, not after.
+robustness:
+  enabled: true
+  priority: 1000                  # its test simulations go before everything else in the queue (lane "check")
+  max_sims: 20                    # test simulations per alpha at most ([ST]: roughly 10 to 20)
+  every_seconds: 4
+  start_per_step: 2
+  auto:
+    enabled: true                 # finalists of the agent are checked without my asking, the best first
+    verdicts: [ready, unverified, checking]   # which finalists
+    min_sharpe: 0                 # 0 = every finalist; e.g. 1.6 = only those with at least this Sharpe
+    per_day: 10                   # at most this many automatic checks a day (each costs up to max_sims simulations)
+    every_seconds: 60
+  tests:
+    rank: true                    # [RT] rank(alpha)
+    sign: true                    # [RT] sign(alpha)
+    lags: [1, 2, 5, 10]           # [ST] 4: ts_delay(alpha, k)
+    windows: true                 # [ST] 2: lookback windows x0.7 and x1.4
+    decay: true                   # [ST] 2: decay about half and about double
+    neutralization: true          # [ST] 2: one step coarser and one finer (MARKET > SECTOR > INDUSTRY > SUBINDUSTRY)
+    truncation: true              # [ST] 2: half and double
+    universes: 2                  # [RT] [ST] 3: this many smaller universes (TOP<n>); 0 = none
+    super_universe: true          # [RT] the next wider universe
+    delay_switch: true            # [ST] 4: the other delay, when the data exists there
+    region: true                  # [ST] 5: one other region where every data field exists (evidence only)
+    turnover_series: true         # [RT] turnover of the last years against before (one read of the alpha's turnover)
+  limits:
+    rank_keep: 0.5                # [RT] Sharpe of rank(alpha) / Sharpe
+    sign_keep: 0.4                # [RT] Sharpe of sign(alpha) / Sharpe
+    self_os_years: 2              # [RT] self out-of-sample = the last 2 to 4 years of the PnL
+    os_is_sharpe: 0.7             # [RT] Sharpe of those years / Sharpe before
+    os_is_turnover: 1.0           # [RT] turnover of those years / turnover before, at most
+    sub_universe_factor: 0.75     # [RT] factor x sqrt(sub size / size) x Sharpe (BRAIN's sub-universe formula)
+    super_universe_keep: 0.7      # [RT] share of the Sharpe kept in the wider universe
+    test_universe_keep: 0.5       # mine: a universe whose size the name does not tell
+    losing_years_in_a_row: 1      # [ST] 1: two losing years in a row need an explanation (a warning)
+    max_top_year_share: 0.5       # [ST] 1: one year carries the result (the post gives no number; the guard's value)
+    halves_keep: 0.5              # mine: second half of the PnL / first half
+    lag1_keep: 0.5                # mine: Sharpe kept with one extra day of lag; below = a cliff
+    delay0_keep: 0.8              # mine: a delay-1 alpha in delay 0 should hold or improve; warns below
+    delay1_collapse: 0.3          # mine: a delay-0 alpha in delay 1; warns below (the edge lives in the first day)
+    neighbour_keep: 0.7           # mine: a changed parameter warns below; the median of all decides plateau or peak
+    region_opposite: 0.5          # mine: Sharpe beyond +/- this in the second region counts as a sign
+    turnover_min: 0.05            # [KM] 2: turnover between 5% and 25% (a tip; only a warning)
+    turnover_max: 0.25
+    corr_max: 0.5                 # [KM] 4: correlation with my submissions below 50%...
+    corr_good: 0.3                # ...ideally under 30%. The failing bar is mine, in config/rules.yaml
+  verdict:
+    drop_failed_groups: 2         # [ST] "a pattern of failures is a verdict": fails in this many groups = drop
+    min_tests: 6                  # fewer judged tests than this = hold (not enough evidence)
+  llm:
+    enabled: true                 # off = the rule verdict is the final one
+    max_calls_per_day: 60
+    wait_minutes: 30              # no provider for this long: the rule verdict stands (ask again from the tab)
+    call_timeout_seconds: 600
+    share_formula: auto           # auto = my own formulas only to providers marked "sees my alphas"; never = to nobody
+
+# Osmosis lab (docs/osmosis.md): which submitted alphas get Osmosis points, and how many. It only suggests; points
+# on the platform change only when I press "Apply to BRAIN" on a suggestion and confirm.
+# [OG] = the platform's Learn page "Osmosis Allocation Guide for Consultants" (as synced 2026-12-01).
+# mine = a number the guide does not give: a starting value that I should set myself.
+osmosis:
+  enabled: true
+  points_per_scope: 100000        # [OG] exactly this many points in a scope (region x delay)
+  min_alphas: 10                  # [OG] on at least this many alphas
+  min_scopes: 3                   # [OG] in at least this many scopes
+  types: [REGULAR, SUPER, RA_CHILD]   # [OG] every alpha type counts; an RA parent cannot carry points
+  shortlist: 150                  # mine: the best alphas by score (and every alpha with points) are compared: one PnL read each
+  show_left_out: 30               # the best alphas without points that a suggestion still lists, with the reason
+  every_seconds: 3
+  pages_per_step: 1               # pages of my alpha list per loop of the agent
+  pnl_per_step: 3                 # daily PnL reads per loop of the agent
+  scope_filter: true              # ask the platform for the scope only; refused = the whole submitted list is read
+  history_start: "2018-01-01"
+  corr:
+    years: 4                      # mine: correlation over the last years of the daily PnL
+    min_overlap: 120
+  score:
+    investable_keep_min: 0.4      # [OG] Sharpe down by about 60% or more under investability constraints = leave out, unless unique
+    turnover_high: 0.20           # [OG] turnover above 20% only with a robust investable Sharpe
+    turnover_keep: 0.7            # mine: "robust" = the investable Sharpe keeps this share of the plain one
+    turnover_penalty: 0.5         # mine: the score of a fast alpha without it is multiplied by this
+    os_weight: 0.5                # mine: how much the out-of-sample / in-sample Sharpe ratio moves the score
+    recent_weight: 0.5            # mine: how much the last years of the backtest against all of it move the score
+    recent_years: 2               # mine
+    floor: 0.5                    # mine: neither of the two can move a score below x0.5 ...
+    cap: 1.2                      # ... or above x1.2
+  select:
+    corr_max: 0.7                 # mine: two alphas at or above this are one idea; the better one carries the points
+    unique_corr: 0.3              # mine: below this against everything in the mix = "unique" ([OG]'s exception)
+    keep_score: 0.35              # mine: alphas scoring under this share of the best are left out
+    max_alphas: 40                # mine: [OG] "a larger number of high-quality alphas"; raise it for a wider mix
+  weights:
+    max_alpha_share: 0.15         # mine: no alpha above this share of the scope's points
+    max_category_share: 0.35      # mine: [OG] "avoid concentration in specific datasets or category"
+    max_dataset_share: 0.25       # mine
+    vol_power: 0.5                # mine: calmer alphas get somewhat more (0 = off, 1 = equal risk)
+  gradual:
+    max_move: 0.5                 # mine: [OG] "avoid frequent radical reshuffles": at most this share of the points moves at once
+    dust: 0.005                   # leftovers under this share on an alpha that is on its way out go at once
+  llm:
+    enabled: true                 # off = the allocation by the rules is the suggestion
+    role: review                  # which model of a provider answers (Settings tab, AI providers)
+    max_calls_per_day: 12
+    wait_minutes: 20              # no provider for this long: the allocation by the rules stands (ask again from the tab)
+    call_timeout_seconds: 900
+    share_formula: auto           # auto = formulas only to providers marked "sees my alphas"; never = to nobody
+  apply:
+    enabled: true                 # the "Apply to BRAIN" button of a suggestion (it asks me to type a confirmation)
+    max_age_hours: 72             # a suggestion older than this is not applied: make a new one
+    per_step: 2                   # alphas changed per loop of the agent
+
+finalize:
+  min_score: 1.0                  # your quality bar: 1.0 = sharpe and fitness at the limits BRAIN reports
+  max_self_corr: 0.65             # local estimate must be below this before the platform check is used
+  corr_years: 4
+  min_overlap_days: 120
+  pnl_fetch_per_loop: 4           # your submitted alphas' PnL is downloaded gradually, per region
+  platform_check: true            # final answer: GET /alphas/<id>/check (self and production correlation)
+  max_check_tries: 6
+
+llm:                              # optional: Claude writes new idea templates from your results
+  model: claude-opus-5-5
+  ideas_per_call: 8
+  effort: medium
+
+# Correlation checks run ONLY when you press Check corr (dashboard). Each check asks BRAIN for self and
+# production correlation of one alpha; the whole agent runs one check at a time (BRAIN slows down otherwise).
+correlation:
+  wait_minutes: 90                # give up on one alpha after this long (it is then "unverified" / failed)
+
+notify:
+  desktop: true                   # Windows notification when the BRAIN session is about to expire or has expired
+  session_minutes: 20             # ...this many minutes before it runs out
+
+loop:
+  sleep_seconds: 2
+  idle_sleep_seconds: 30
+
+# SuperAlpha lab (docs/agent.md "SuperAlpha lab"). Runs inside the agent; start / stop it from the dashboard's
+# SuperAlpha tab or `vault super start|stop`. Selections are counted with Run Selection (read-only GET); only
+# selections that pick between min_count and max_count alphas (selection limit 999) are simulated.
+superalpha:
+  enabled: true
+  start: stop                     # state after the first start; the dashboard / `vault super start` switches it on
+  targets: auto                   # auto = where you build SuperAlphas most; or e.g. ["USA:1", "EUR:1", "GLB:1"]
+  auto_targets: 4
+  min_own_alphas: 40              # auto targets need this many submitted alphas in the region
+  pool: own                       # own | others | all | mixed: which alphas every selection may pick (dashboard: SuperAlpha tab)
+                                  # own adds `own`, others adds `not(own)` (non-self has a quarterly quota), all = no filter
+  selection_limit: 999            # always 999: the selection expression itself decides how many
+  min_count: 20                   # a selection must pick at least this many alphas ...
+  max_count: 200                  # ... and at most this many, to be simulated
+  max_overlap: 0.75               # skip a selection whose alphas overlap an earlier one this much (Jaccard)
+  neutralizations: []             # the only neutralizations SuperAlphas may use, each used equally often; [] = the
+                                  # settings of my best SuperAlphas in the region decide (dashboard: SuperAlpha tab)
+  max_sims_per_selection: 8       # one selection never gets more simulations than this, however good it looks
+  combo_family_variants: 2        # combos that differ only in numbers / combo_a mode: at most this many are used
+  improve_factor: 1.02            # only a result this much above the selection's best earns narrowed selections
+                                  # and number variants of its combo
+  adjust: true                    # out of range -> tightened (thresholds x sqrt(max/count), `own` added) or loosened copies
+  adjust_depth: 3                 # ...at most this many steps from the original
+  component_activation: IS        # IS = longer history; OS = only the out-of-sample part of each component
+  max_concurrent: 3               # BRAIN: three concurrent SuperAlpha simulations per person
+  region_limits: {GLB: 1}         # ... and only one GLB SuperAlpha at a time
+  max_sims_per_day: 400
+  count_in_quota: true            # count SuperAlpha simulations in the daily 5,000 (to be safe)
+  combos_per_selection: 2         # combos tried on a new selection; good ones get combo_trials more
+  combo_trials: 2
+  mutations_per_good: 2           # changed versions of a selection whose result improved (a filter on a little-used
+                                  # property or another ranking, more often than a moved threshold)
+  good_score: 2.0                 # score = min(sharpe / sharpe limit, fitness / fitness limit); 2 = twice the limits
+  refine_score: 4.0
+  profiles_per_target: 3          # settings profiles taken from your best SuperAlphas in the region
+  explore_profile_share: 0.25
+  counts_per_loop: 2
+  selection_low_water: 8
+  queue_low_water: 6
+  grammar_batch: 10
+  history_selections: 15
+  history_combos: 12
+  use_llm: true                   # the LLM writes selections and combos from the Learn pages, your history and results
+  llm_every_minutes: 30           # per target, only when the pipe runs low
+  max_llm_calls_per_day: 20       # also counted in research.max_llm_calls_per_day
+  llm_selections: 12
+  llm_combos: 4
+  platform_check: true
+  checks_per_day: 40
+  max_check_tries: 6
+  corr_free: 0.3                  # final = score * (1 - corr_weight * max(0, max(self, prod corr) - corr_free))
+  corr_weight: 1.0
+  properties: true                # tag (properties.tags) + selection / combo descriptions, no LLM call
+  max_retries: 1
+  poll_seconds: 15
+  timeout_minutes: 180
+  # Focus: narrow research on one SuperAlpha to bring its correlation down (dashboard: Focus button).
+  focus:
+    target_corr: 0.25             # stop when the correlation is at or below this
+    metric: self                  # what the target applies to: self | prod | max (both are measured when you press Check)
+    min_keep: 0.6                 # a variant must keep this share of the seed's sharpe
+    max_rounds: 6
+    exclusive: true               # while a focus runs, the lab's simulations go to it
+    correlated_supers: 3          # submitted SuperAlphas whose components are listed each round
+    selection_variants: 4         # property filters that drop shared components
+    pair_variants: 2              # ... and pairs of them
+    settings_variants: 2          # neutralizations the correlated SuperAlphas do not use
+    combo_variants: 1             # diversity combos (self_corr based)
+    max_components: 1000
+    stale_days: 3                 # a focus with no progress for this long is stopped

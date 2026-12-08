@@ -1,0 +1,29 @@
+name: release
+
+# Pushing a tag like v1.2.3 runs the tests, builds the launcher and alpha-vault-1.2.3.zip, and publishes the zip as a
+# GitHub release.
+# Installed copies find it with "Update Alpha Vault" (the latest release of this repository).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install --disable-pip-version-check -e ".[dev]"
+      - run: python -m pytest -q
+      - run: python tools/build_launcher.py        # "Alpha Vault.exe", from tools/launcher.cs
+      - run: python tools/build_release.py --tag "${{ github.ref_name }}"
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/*.zip --title "Alpha Vault ${{ github.ref_name }}" --generate-notes

@@ -1,0 +1,49 @@
+# Starter template library for the nugget lane. Replace or extend it with your own.
+#
+# An alpha = TEMPLATE( NUGGET( cleaned fields ) ).
+#   {a} {b}   cleaned fields: ts_backfill(field, w), or ts_backfill(vec_op(field), w) for a VECTOR field
+#   {N} {M}   nuggets (M comes from a dataset of another category: a blend)
+#   {g}       a group valid in the region     {d} {d2}  windows from the lists given per entry
+#
+# These are plain, textbook transformations: a level, a ratio, a change, a position against the stock's own
+# history or against its peers. They say nothing about which data works; every alpha is judged by its own
+# simulation and by the overfitting guard. Entries whose operators your account does not have are skipped
+# at load. `family` is what the lane keeps balanced.
+
+clean:
+  backfill_windows: [20, 60, 120, 250]
+  vector_ops: [vec_avg, vec_sum, vec_max, vec_stddev, vec_count]
+
+# How one or two cleaned fields become one input with meaning. `pair`: opposite = the two fields should be
+# counterparts (call / put, up / down, buy / sell); related = same dataset; any.
+nuggets:
+  - {id: level, fields: 1, expr: "{a}", idea: "the level of the field itself"}
+  - {id: size_scaled, fields: 1, expr: "{a} / cap", idea: "the field relative to company size"}
+  - {id: norm_diff, fields: 2, pair: opposite, expr: "({a} - {b}) / (abs({a}) + abs({b}) + 0.001)",
+     idea: "the balance between two opposite quantities, scale free"}
+  - {id: net, fields: 2, pair: opposite, expr: "{a} - {b}", idea: "one side minus the other"}
+  - {id: ratio, fields: 2, pair: related, expr: "winsorize({a}, std=3) / (abs({b}) + 1)",
+     idea: "one quantity per unit of the other, outliers capped"}
+  - {id: rank_spread, fields: 2, pair: related, expr: "rank({a}) - rank({b})",
+     idea: "where a stock stands on one measure versus the other"}
+  - {id: rank_sum, fields: 2, pair: related, expr: "rank({a}) + rank({b})", idea: "two related measures both high"}
+
+# One nugget in, one alpha out.
+templates:
+  - {id: level_rank, family: level, expr: "rank({N})"}
+  - {id: level_group, family: level, expr: "group_rank({N}, {g})"}
+  - {id: level_smooth, family: level, expr: "rank(ts_decay_linear({N}, {d}))", d: [10, 20, 40]}
+  - {id: hist_rank, family: own_history, expr: "group_rank(ts_rank({N}, {d}), {g})", d: [120, 250, 500]}
+  - {id: hist_z, family: own_history, expr: "rank(ts_zscore({N}, {d}))", d: [63, 126, 252]}
+  - {id: hist_z_group, family: own_history, expr: "group_zscore(ts_zscore({N}, {d}), {g})", d: [63, 126, 252]}
+  - {id: change, family: change, expr: "rank(ts_delta({N}, {d}))", d: [5, 20, 60]}
+  - {id: change_per_vol, family: change, expr: "rank(divide(ts_delta({N}, {d}), ts_std_dev({N}, {d})))", d: [10, 20, 60]}
+  - {id: change_group, family: change, expr: "group_neutralize(ts_zscore(ts_delta({N}, {d}), 63), {g})", d: [5, 20, 60]}
+  - {id: deviation, family: deviation, expr: "rank({N} - ts_mean({N}, {d}))", d: [20, 60, 120]}
+  - {id: stability, family: stability, expr: "rank(-ts_std_dev({N}, {d}))", d: [60, 120, 250]}
+
+# Two nuggets from datasets of DIFFERENT categories.
+blends:
+  - {id: z_sum, family: blend_sum, expr: "group_neutralize(zscore({N}) + zscore({M}), {g})"}
+  - {id: rank_product, family: blend_product, expr: "rank({N}) * rank({M})"}
+  - {id: hist_sum, family: blend_sum, expr: "group_zscore(ts_rank({N}, {d}) + ts_rank({M}, {d}), {g})", d: [120, 252]}
