@@ -1727,8 +1727,9 @@ class Api:
                             + f"Run on {reply.provider} ({reply.model}) "
                             + ("with web search." if web else "WITHOUT web search: the format check counts, but the stocks come "
                                "from the model's memory, not from today's facts. Compare stability only between runs of one kind."))
-                spc.record_output(own, pid, output, source, model)
+                # the note first: the status leaves 'testing' in record_output, and a reader must find both together
                 own.execute("UPDATE spc_prompts SET note = ? WHERE prompt_id = ?", (note, pid))
+                spc.record_output(own, pid, output, source, model)
             except Exception as exc:  # the prompt goes back to where it was, with the reason
                 reason = "; ".join(problems) or str(exc)
                 own.execute("UPDATE spc_prompts SET status = ?, note = ? WHERE prompt_id = ?",

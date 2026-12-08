@@ -376,7 +376,7 @@ class Focus:
                                     for a, prof in profiles.items() if a in state["corr"]), default=0.0) for c in comps}
         state["summary"] = (f"round {f['round'] + 1}: {p['alpha_id']} correlation {state.get('parent_corr')}; "
                             f"{n_shared} of {len(comps)} components are also in the correlated SuperAlphas "
-                            f"({', '.join(f'{k} {v['corr']:.2f}' for k, v in state['corr'].items())}); "
+                            f"({', '.join('%s %.2f' % (k, v['corr']) for k, v in state['corr'].items())}); "
                             f"variants drop {mode}")
         rnd = f["round"] + 1
         made = 0

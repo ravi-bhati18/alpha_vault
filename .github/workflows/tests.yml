@@ -1,0 +1,26 @@
+name: tests
+
+# Runs the tests on every push to main and on every pull request, on the oldest Python the program supports and
+# on a newer one. A release (a tag like v1.2.3, see release.yml) should only be made from a commit that is green here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --disable-pip-version-check -e ".[dev]"
+      - run: python -m pytest -q
