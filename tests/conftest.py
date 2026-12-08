@@ -132,3 +132,14 @@ def make_client(clock):
         return client, adapter
 
     return factory
+
+
+def pytest_runtest_logreport(report):
+    """On GitHub, a failed test becomes an annotation of the run (its name and the last line of the error), so
+    a failure on a system nobody has at hand can be read without the full log."""
+    import os
+
+    if report.failed and os.environ.get("GITHUB_ACTIONS"):
+        last = str(report.longrepr).strip().splitlines()[-1] if report.longrepr else ""
+        text = f"{report.nodeid} ({report.when}): {last}".replace("%", "%25").replace("\r", " ").replace("\n", " ")
+        print(f"\n::error title=test failed::{text[:900]}")
