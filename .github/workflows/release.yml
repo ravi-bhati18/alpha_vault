@@ -1,8 +1,12 @@
 name: release
 
-# Pushing a tag like v1.2.3 runs the tests, builds the launcher and alpha-vault-1.2.3.zip, and publishes the zip as a
-# GitHub release.
-# Installed copies find it with "Update Alpha Vault" (the latest release of this repository).
+# Pushing a tag like v1.2.3 runs the tests, packs the apps and publishes them as a GitHub release:
+#   AlphaVault-windows-x64-setup.exe     the Windows installer (Python inside)
+#   AlphaVault-macOS-arm64.dmg           the Mac app for Apple Silicon
+#   AlphaVault-macOS-x86_64.dmg          the Mac app for Intel
+#   alpha-vault-1.2.3.zip                the source edition (needs Python on the computer)
+# Installed copies find the release with "Check for updates" (the latest release of this repository).
+# A Mac build that fails does not hold the release back: it is published with the files that were built.
 on:
   push:
     tags: ["v*"]
@@ -11,19 +15,59 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: python -m pip install --disable-pip-version-check -e ".[dev]"
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check -e ".[dev,build]"
       - run: python -m pytest -q
-      - run: python tools/build_launcher.py        # "Alpha Vault.exe", from tools/launcher.cs
+      - run: python tools/build_launcher.py        # "Alpha Vault.exe" of the source edition, from tools/launcher.cs
       - run: python tools/build_release.py --tag "${{ github.ref_name }}"
+      - run: python tools/build_app.py             # the installed app and its setup program
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]             # Apple Silicon, Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --disable-pip-version-check -e ".[dev,build]"
+      - run: python tools/build_app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, macos]
+    if: ${{ always() && needs.windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
       - name: Publish the release
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" dist/*.zip --title "Alpha Vault ${{ github.ref_name }}" --generate-notes
+        run: |
+          ls -l files
+          gh release create "${{ github.ref_name }}" files/* --title "Alpha Vault ${{ github.ref_name }}" \
+            --notes-file .github/release-notes.md --generate-notes

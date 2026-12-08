@@ -18,7 +18,8 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 - **Dashboard**: press *Log in*. The password is used for one request and then dropped; it is never written
   to disk, the database or a log. With biometrics switched on, the page shows the link to complete it.
 - **Files**, if you prefer the command line: a file `.brain_credentials` in your home folder containing
-  `["email","password"]`, or `BRAIN_EMAIL` / `BRAIN_PASSWORD` in a `.env` file in the program folder.
+  `["email","password"]`, or `BRAIN_EMAIL` / `BRAIN_PASSWORD` in a `.env` file in your data folder (the installed app: *Open my data folder* in its
+  window) or in the program folder (from source).
 - The session lasts about 12 hours and is saved in your home folder as `.brain_vault_session.json`, so a
   restart does not ask again. That file is a live token: keep it private; delete it to force a fresh login.
 - A rejected login is never retried automatically, because repeated attempts can lock an account.
@@ -86,8 +87,10 @@ agent's own simulations. Use a provider only if you are comfortable with that.
 
 ## Commands
 
-The dashboard covers daily use. In a terminal, from the program folder, `.venv\Scripts\vault` gives the same
-and more:
+The dashboard covers daily use. In a terminal, `vault` gives the same and more. The installed app has it next
+to the window program (Windows: `"%LOCALAPPDATA%\Programs\Alpha Vault\vault.exe"`, Mac:
+`"/Applications/Alpha Vault.app/Contents/MacOS/vault"`); from source it is `.venv\Scripts\vault` in the
+program folder:
 
 | Command | What it does |
 | --- | --- |

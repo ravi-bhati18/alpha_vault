@@ -1,5 +1,20 @@
 # Changes
 
+## 0.2.0
+
+Alpha Vault is now an app you install.
+
+- **Windows:** `AlphaVault-windows-x64-setup.exe` installs it for your user account, with Start menu and Desktop
+  shortcuts and an entry under Installed apps. **Mac:** a `.dmg` for Apple Silicon and one for Intel.
+- Python is inside the app. Nothing else to install, and no download at the first start (the zip edition needed
+  Python on the computer and installed its packages from the internet, which could stop half way).
+- A small window is the program: Open dashboard, Check for updates, Open my data folder, Quit.
+- Your database, logs, keys and settings live in your own data folder, outside the program, so an update or an
+  uninstall never touches them.
+- Updates: the Windows app downloads the new setup, checks its checksum and installs it; the Mac app opens the
+  release page.
+- The zip edition is still attached to every release, for developers and for computers that have Python.
+
 ## 0.1.1
 
 The first version with a release to download.

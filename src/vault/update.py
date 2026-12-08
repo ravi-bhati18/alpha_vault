@@ -4,6 +4,10 @@ An installed copy is a folder unpacked from a release zip. It has a `VERSION` fi
 the GitHub repository its releases come from. `vault update` asks GitHub for the latest release, downloads its
 zip and replaces the program files in that folder.
 
+An installed app (setup.exe on Windows, the .app on a Mac, see `vault.bootstrap`) is updated differently: its
+program files are inside the app, so the new installer of the release is downloaded and run (Windows), or the
+release page is opened (Mac). The check is the same.
+
 What an update never touches: `data/` (the database and raw pages), `logs/`, `.env`, the virtual environment,
 `notes/`, and any file in `config/` that was edited by hand (the new default is written next to it as
 `<name>.new`). Settings changed on the dashboard live in the database and are kept as well.
@@ -19,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import platform
 import re
 import subprocess
 import sys
@@ -28,6 +33,7 @@ from typing import Any, Callable
 
 import requests
 
+from vault import bootstrap
 from vault.config import PROJECT_ROOT
 
 API = "https://api.github.com/repos/{repo}/releases/latest"
@@ -101,8 +107,39 @@ def latest(repo: str, get: Callable[..., Any] = requests.get) -> dict[str, Any] 
         raise UpdateError(f"GitHub answered {response.status_code} for the releases of {repo}. Try again later.")
     data = response.json()
     asset = next((a for a in data.get("assets") or [] if str(a.get("name", "")).lower().endswith(".zip")), None)
+    assets = [{"name": str(a.get("name") or ""), "url": a.get("browser_download_url"), "digest": a.get("digest")}
+              for a in data.get("assets") or [] if a.get("browser_download_url")]
     return {"version": str(data.get("tag_name") or "").lstrip("vV"), "notes": str(data.get("body") or "")[:2000],
-            "page": data.get("html_url"), "zip_url": (asset or {}).get("browser_download_url") or data.get("zipball_url")}
+            "page": data.get("html_url"), "zip_url": (asset or {}).get("browser_download_url") or data.get("zipball_url"),
+            "assets": assets}
+
+
+def installer_asset(release: dict[str, Any], system: str = sys.platform, machine: str | None = None) -> dict[str, Any] | None:
+    """The file of a release that installs the app on this kind of computer, or None."""
+    machine = (machine or platform.machine()).lower()
+    arm = machine in ("arm64", "aarch64")
+    for asset in release.get("assets") or []:
+        name = asset["name"].lower()
+        if system.startswith("win") and name.endswith("-setup.exe"):
+            return asset
+        if system == "darwin" and name.endswith(".dmg") and (("arm64" in name) == arm):
+            return asset
+    return None
+
+
+def fetch_installer(release: dict[str, Any], folder: Path, get: Callable[..., Any] = requests.get) -> Path:
+    """Download the installer of a release into a folder and check it against the checksum GitHub publishes."""
+    asset = installer_asset(release)
+    if asset is None:
+        raise UpdateError("This release has no installer for this computer. Open the release page and choose a file.")
+    blob = download(asset["url"], get)
+    digest = str(asset.get("digest") or "")
+    if digest.startswith("sha256:") and digest.split(":", 1)[1].lower() != _sha(blob):
+        raise UpdateError("The downloaded installer does not match the checksum of the release. Not run.")
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / PurePosixPath(asset["name"]).name
+    target.write_bytes(blob)
+    return target
 
 
 def download(url: str, get: Callable[..., Any] = requests.get) -> bytes:
@@ -161,6 +198,14 @@ def installed_files(root: Path = PROJECT_ROOT) -> dict[str, str]:
         return {str(k): str(v) for k, v in (data.get("files") or {}).items()}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def installed_version(root: Path = PROJECT_ROOT) -> str | None:
+    """The version whose program files were last written into this folder (None: never recorded)."""
+    try:
+        return json.loads((root / INSTALLED).read_text(encoding="utf-8")).get("version") or None
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def record_installed(root: Path, files: dict[str, str], version: str | None) -> None:
@@ -241,7 +286,8 @@ def refresh_packages(root: Path) -> bool:
 def check(root: Path = PROJECT_ROOT, get: Callable[..., Any] = requests.get) -> dict[str, Any]:
     """Is there a newer release? Never raises: the answer says why it could not tell."""
     installed, repo = current_version(root), repository(root)
-    out: dict[str, Any] = {"installed": installed, "repo": repo, "latest": None, "available": False, "page": None, "note": None}
+    out: dict[str, Any] = {"installed": installed, "repo": repo, "latest": None, "available": False, "page": None, "note": None,
+                           "app": bootstrap.is_frozen(), "release": None}
     if is_development(root):
         out["note"] = "development folder (updated with git, not with releases)"
     elif repo is None:
@@ -255,12 +301,16 @@ def check(root: Path = PROJECT_ROOT, get: Callable[..., Any] = requests.get) -> 
             if release is None or not release["version"]:
                 out["note"] = "no release published yet"
             else:
-                out.update(latest=release["version"], page=release["page"], available=newer(release["version"], installed))
+                out.update(latest=release["version"], page=release["page"], available=newer(release["version"], installed),
+                           release=release)
     return out
 
 
 def update(root: Path = PROJECT_ROOT, echo: Callable[[str], None] = print, get: Callable[..., Any] = requests.get,
            packages: Callable[[Path], bool] = refresh_packages) -> dict[str, Any]:
+    if bootstrap.is_frozen():
+        raise UpdateError("This is the installed app: its updates come as a new installer. Open the Alpha Vault window "
+                          "and press \"Check for updates\".")
     if is_development(root):
         raise UpdateError("This is a development folder (it has a .git folder or no VERSION file). Update it with git.")
     repo = repository(root)

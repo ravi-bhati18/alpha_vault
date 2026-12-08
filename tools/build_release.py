@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = "Alpha Vault.exe"
-LOCAL_ONLY = {"data", "logs", "notes", "dist", ".venv", ".git", ".env", ".installed.json", ".pytest_cache", "__pycache__",
+LOCAL_ONLY = {"data", "logs", "notes", "dist", "build", ".venv", ".git", ".env", ".installed.json", ".pytest_cache", "__pycache__",
               ".alpha-vault-public"}
 
 

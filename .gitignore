@@ -17,6 +17,7 @@ notes/
 *.updating
 *.old
 dist/
+build/
 
 # Python
 .venv/

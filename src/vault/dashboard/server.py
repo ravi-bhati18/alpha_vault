@@ -38,6 +38,7 @@ from vault.config import Settings, code_stamp
 from vault.dashboard.login import DashboardLogin
 from vault.jobs.scope import ScopeError, combos
 from vault import spc
+from vault import bootstrap
 from vault import update as updater
 from vault.storage import db
 
@@ -131,8 +132,8 @@ class Api:
             self._release_busy = True
             threading.Thread(target=self._check_release, daemon=True).start()
         found = self._release[1] if self._release else {}
-        return {"version": version, "update": {"available": bool(found.get("available")), "latest": found.get("latest"),
-                                               "page": found.get("page")}}
+        return {"version": version, "installed_app": bootstrap.is_frozen(),
+                "update": {"available": bool(found.get("available")), "latest": found.get("latest"), "page": found.get("page")}}
 
     def _check_release(self) -> None:
         try:

@@ -29,7 +29,8 @@ from typing import Any, Callable
 import requests
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from vault.config import PROJECT_ROOT
+
 LIBRARY = PROJECT_ROOT / "knowledge" / "spc_prompts.yaml"
 
 KEYS = ("company_name", "ticker", "isin", "mic", "confidence_score", "investment_horizon", "return_prediction")
