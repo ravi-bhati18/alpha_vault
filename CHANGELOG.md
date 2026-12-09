@@ -1,5 +1,16 @@
 # Changes
 
+## 0.3.1
+
+- **Sync data is minutes, not hours.** The data fields of a market (region, delay, universe) now come in one
+  request instead of one request per 50 fields: about 50 requests for the whole catalogue where there were
+  11,400. Every answer is checked against the dataset list; a market the platform does not hand over whole,
+  or a dataset whose number of fields differs, is downloaded the old way, 50 at a time.
+- Every universe now has its own coverage and alpha counts for its fields (before, the other universes of a
+  region took them from the one that was downloaded).
+- If you changed `config/settings.yaml` yourself, add `bulk: true` under `datafields:` (the new file is next to
+  yours as `settings.yaml.new`).
+
 ## 0.3.0
 
 Made for many people on free AI keys.

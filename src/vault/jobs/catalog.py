@@ -1,8 +1,15 @@
 """Phase 3: datasets and data fields for every instrument / region / delay / universe combo.
 
-Data fields are paged per dataset with `dataset.id=`, because a plain combo query refuses offsets of
-10,000 and more (USA/D1/TOP3000 alone has ~91k fields). The server allows 30 data-field requests a
-minute and 50 fields a page, so the only way to be faster is to ask for less:
+Data fields come a whole market (instrument / region / delay / universe) at a time: `GET /data-fields`
+with `Accept: application/json;version=3.0`, the four scope parameters and no `limit` answers with every
+field of the market in one response (verified 2026-12-09: 2,744 of 2,744 fields of JPN/D0/TOP1600 in
+4.7 s). That is `datafields.bulk: true`: one request per market instead of one per 50 fields. Every answer
+is checked against the dataset list; a market the server does not hand over whole (region ALL is said to
+be one) and a dataset whose number of fields differs are downloaded the old way.
+
+The old way: fields are paged per dataset with `dataset.id=`, because a plain combo query refuses offsets
+of 10,000 and more (USA/D1/TOP3000 alone has ~91k fields). The server allows 30 data-field requests a
+minute and 50 fields a page, so the only way to be faster there is to ask for less:
 
 - a dataset is downloaded for ONE universe of its region / delay; the other universes have the same
   field list and are filled from that download (their own coverage and counts are kept);
@@ -18,6 +25,7 @@ import math
 import sqlite3
 import re
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -35,6 +43,9 @@ DATAFIELD_PAGE = 50          # server maximum (limit=100 -> "pagination limit to
 OFFSET_LIMIT = 10_000        # offsets at or above this are refused
 FIELD_TYPES = ("MATRIX", "VECTOR", "GROUP")
 DEFAULT_SECONDS_PER_REQUEST = 2.0  # data-fields: the server allows 30 requests a minute
+BULK_ACCEPT = {"Accept": "application/json;version=3.0"}   # the API version that hands a market over whole
+BULK_TIMEOUT = 180.0         # seconds without a byte; a large market is ~40 MB and takes the server a while
+BULK_CHUNK = 2000            # rows per transaction, so another process (the agent) is never locked out for long
 
 
 class _Scoped(Job):
@@ -207,6 +218,31 @@ def field_tasks(conn: sqlite3.Connection, regions: list[str] | None = None, only
     return sorted(tasks, key=task_order(place))
 
 
+def bulk_markets(conn: sqlite3.Connection, regions: list[str] | None = None, only: str | None = None,
+                 full: bool = False, place: dict[tuple[str, int], int] | None = None) -> list[tuple[Combo, int, int]]:
+    """(market, datasets, fields) for every market with a dataset whose fields must be downloaded (every
+    market with `full`): my research targets first when `place` is given, and the universe I research first."""
+    allowed = set(combos(conn, regions, only))
+    prefer = preferred_universes(conn)
+    found = []
+    for r in conn.execute("SELECT instrument_type, region, delay, universe, COUNT(*) AS n, SUM(field_count) AS fields "
+                          f"FROM datasets WHERE field_count > 0 {'' if full else 'AND ' + needs_sync()} GROUP BY 1, 2, 3, 4"):
+        combo = Combo(r["instrument_type"], r["region"], r["delay"], r["universe"])
+        if combo in allowed:
+            found.append((combo, int(r["n"]), int(r["fields"] or 0)))
+
+    def order(item: tuple[Combo, int, int]):
+        c = item[0]
+        return (place.get((c.region, c.delay), len(place)) if place is not None else 0, c.region, c.delay,
+                prefer.get((c.region, c.delay)) != c.universe, c)
+    return sorted(found, key=order)
+
+
+def bulk_seconds(fields: int, markets: int) -> float:
+    """A guess before anything is measured: a few seconds a market plus the download (~0.5 KB a field)."""
+    return markets * 4.0 + fields / 2000.0
+
+
 def seconds_per_request(conn: sqlite3.Connection, jobs: tuple[str, ...] = ("datafields",),
                         default: float = DEFAULT_SECONDS_PER_REQUEST) -> float:
     """Measured from past runs of `jobs` when there are any, else a conservative default."""
@@ -222,7 +258,13 @@ def seconds_per_request(conn: sqlite3.Connection, jobs: tuple[str, ...] = ("data
 
 
 def describe_plan(conn: sqlite3.Connection, regions: list[str] | None, start_index: int = 0,
-                  only: str | None = None, full: bool = False) -> dict[str, Any]:
+                  only: str | None = None, full: bool = False, bulk: bool = False) -> dict[str, Any]:
+    if bulk:
+        markets = bulk_markets(conn, regions, only, full)
+        fields = sum(m[2] for m in markets)
+        return {"tasks": sum(m[1] for m in markets), "fields": fields, "rows": fields, "requests": len(markets),
+                "combos": len(markets), "bulk": True, "eta_hours": bulk_seconds(fields, len(markets)) / 3600,
+                "seconds_per_request": bulk_seconds(fields, len(markets)) / max(1, len(markets))}
     tasks = field_tasks(conn, regions, only, full)[start_index:]
     pages = sum(max(1, math.ceil(t.field_count / DATAFIELD_PAGE)) for t in tasks)
     groups = list({tuple(t.key()[:5]): t for t in tasks}.values())
@@ -245,9 +287,13 @@ class DatafieldsJob(_Scoped):
             return "no database yet; run `vault sync settings` and `vault sync datasets` first"
         if not self.ctx.conn.execute("SELECT 1 FROM datasets LIMIT 1").fetchone():
             return "datasets table is empty; run `vault sync datasets` first"
-        p = describe_plan(self.ctx.conn, _regions(self), only=self.ctx.only, full=self.ctx.full)
+        p = describe_plan(self.ctx.conn, _regions(self), only=self.ctx.only, full=self.ctx.full, bulk=self._bulk_on())
         if not p["tasks"]:
             return "nothing to download: no dataset changed since its fields were synced (`--full` downloads all)"
+        if p.get("bulk"):
+            return (f"{p['requests']} markets with {p['tasks']:,} {'datasets' if self.ctx.full else 'changed datasets'}, "
+                    f"{p['fields']:,} fields -> one request per market, about {_duration(p['eta_hours'] * 3600)} "
+                    "(a market the server does not hand over whole is paged per dataset; no network used for this estimate)")
         return (f"{p['tasks']:,} {'datasets' if self.ctx.full else 'changed datasets'}, {p['fields']:,} fields "
                 f"({p['rows']:,} rows over {p['combos']} combos) -> {p['requests']:,} requests at "
                 f"~{p['seconds_per_request']:.1f} s each = about {_duration(p['requests'] * p['seconds_per_request'])} "
@@ -257,13 +303,19 @@ class DatafieldsJob(_Scoped):
         if not self.conn.execute("SELECT 1 FROM datasets LIMIT 1").fetchone():
             raise RuntimeError("datasets table is empty; run `vault sync datasets` first")
         full = bool(self.ctx.full or (cursor or {}).get("full"))   # an interrupted full pass stays a full pass
+        # `datafields.order: targets` (config/settings.yaml): the regions I research are downloaded first.
+        targets_first = str((getattr(self.ctx.settings, "datafields", None) or {}).get("order", "name")) == "targets"
+        place = research_first(self.conn) if targets_first else None
+        if self._bulk_on():
+            # every market in one request each; what is left after it (a market the server refused, a dataset
+            # whose number of fields differs) is listed below as "still to download" and paged the old way
+            self._bulk(run, cursor, full, place)
+            cursor = cursor if isinstance((cursor or {}).get("task"), list) else None
+            full = False
         if not full:
             local = self._fill_from_siblings()
             if local:
                 self.ctx.echo(f"datafields: {local:,} rows filled from a universe that is already synced (no requests)")
-        # `datafields.order: targets` (config/settings.yaml): the regions I research are downloaded first.
-        targets_first = str((getattr(self.ctx.settings, "datafields", None) or {}).get("order", "name")) == "targets"
-        place = research_first(self.conn) if targets_first else None
         tasks = field_tasks(self.conn, _regions(self), self.ctx.only, full, place)
         if not tasks:
             self.ctx.echo("datafields: nothing to download, no dataset changed since its fields were synced")
@@ -306,6 +358,87 @@ class DatafieldsJob(_Scoped):
                 self.ctx.echo(f"  datafields {index}/{len(tasks)} datasets, {run.rows_fetched + len(items or []):,} fields, "
                               + (f"about {_duration(left * rate)} left" if left else "done"))
             self.fetched(run, len(items or []))
+
+    def _bulk_on(self) -> bool:
+        return bool((getattr(self.ctx.settings, "datafields", None) or {}).get("bulk", False))
+
+    def _bulk(self, run: Run, cursor: dict[str, Any] | None, full: bool, place: dict[tuple[str, int], int] | None) -> None:
+        """Every market that needs it in one request each. A full pass remembers the markets it has had, so a
+        restart goes on with the next one."""
+        had = {tuple(k) for k in ((cursor or {}).get("bulk_done") or []) if isinstance(k, list)} if full else set()
+        markets = [m for m in bulk_markets(self.conn, _regions(self), self.ctx.only, full, place) if tuple(m[0].key()) not in had]
+        if not markets:
+            return
+        fields_left = sum(m[2] for m in markets)
+        self.ctx.echo(f"datafields: {len(markets)} markets, {fields_left:,} fields, one request per market, "
+                      f"about {_duration(bulk_seconds(fields_left, len(markets)))}")
+        started, got, whole = datetime.now(), 0, 0
+        for index, (combo, _, expected) in enumerate(markets, 1):
+            rows = self._bulk_market(run, combo)
+            now = now_iso()
+            if rows is None and full:       # a full pass pages this market again, whatever was synced before
+                with Transaction(self.conn):
+                    self.conn.execute("UPDATE datasets SET fields_synced_count = NULL WHERE instrument_type = ? AND region = ? "
+                                      "AND delay = ? AND universe = ? AND field_count > 0", combo.key())
+            for start in range(0, len(rows or []), BULK_CHUNK):
+                with Transaction(self.conn):
+                    for row in rows[start:start + BULK_CHUNK]:
+                        upsert(self.conn, "datafields", {**_stamp(row, now), "stats_from": None, "stats_synced_at": now}, self.KEY)
+            differ = self._mark_market(combo, rows, now) if rows is not None else 0
+            had.add(tuple(combo.key()))
+            fields_left -= expected
+            got += len(rows or [])
+            whole += rows is not None
+            elapsed = (datetime.now() - started).total_seconds()
+            left = len(markets) - index
+            seconds = (elapsed / got * fields_left + 4.0 * left) if got else bulk_seconds(fields_left, left)
+            with Transaction(self.conn):
+                save_cursor(self.conn, self.name, {"full": full, "bulk_done": sorted(list(k) for k in had) if full else [],
+                                                   "progress": {"done": index, "total": len(markets), "unit": "markets",
+                                                                "requests_left": left, "seconds_left": round(seconds)}})
+            run.rows_upserted += len(rows or [])
+            self.ctx.echo(f"  datafields {index}/{len(markets)} {combo}: "
+                          + ("not handed over whole, its datasets are paged" if rows is None else f"{len(rows):,} fields"
+                             + (f" ({differ} datasets differ from the dataset list and are paged)" if differ else ""))
+                          + (f", about {_duration(seconds)} left" if left else ""))
+            self.fetched(run, len(rows or []))
+        self.ctx.echo(f"datafields: {whole} of {len(markets)} markets came whole, {got:,} fields in {len(markets)} requests")
+
+    def _bulk_market(self, run: Run, combo: Combo) -> list[dict[str, Any]] | None:
+        """The fields of one market from one request, or None when the answer is not the whole market."""
+        try:
+            resp = self.ctx.client.get("/data-fields", combo.params(), headers=BULK_ACCEPT, timeout=BULK_TIMEOUT)
+            body = resp.json()
+        except (ApiError, ValueError) as exc:
+            run.notes.append(f"{combo} in one request: {exc}")
+            logger.warning("datafields %s in one request failed, paging instead: %s", combo, exc)
+            return None
+        results = body if isinstance(body, list) else (body.get("results") if isinstance(body, dict) else None)
+        count = body.get("count") if isinstance(body, dict) else None
+        if not isinstance(results, list) or not results or (isinstance(count, int) and count != len(results)):
+            size = len(results) if isinstance(results, list) else "no"
+            run.notes.append(f"{combo} in one request: {size} rows, count {count}")
+            logger.warning("datafields %s in one request gave %s rows (count %s), paging instead", combo, size, count)
+            return None
+        raw_rel = self.archive_page(run, body, resp)
+        return [parsers.datafield_row(f, combo.columns(), f"{raw_rel}#{i}")
+                for i, f in enumerate(results) if isinstance(f, dict) and f.get("id")]
+
+    def _mark_market(self, combo: Combo, rows: list[dict[str, Any]], now: str) -> int:
+        """Datasets whose fields all came are in sync; one whose number differs from the dataset list stays
+        "to download" and is paged. Returns how many differ."""
+        got = Counter(r["dataset_id"] for r in rows)
+        listed = self.conn.execute("SELECT dataset_id, field_count FROM datasets WHERE instrument_type = ? AND region = ? "
+                                   "AND delay = ? AND universe = ? AND field_count > 0", combo.key()).fetchall()
+        same = [r["dataset_id"] for r in listed if got.get(r["dataset_id"]) == r["field_count"]]
+        with Transaction(self.conn):
+            for start in range(0, len(same), 400):
+                part = same[start:start + 400]
+                self.conn.execute(
+                    "UPDATE datasets SET fields_synced_count = field_count, fields_synced_updated = date_updated, fields_synced_at = ? "
+                    f"WHERE instrument_type = ? AND region = ? AND delay = ? AND universe = ? AND dataset_id IN ({', '.join('?' for _ in part)})",
+                    (now, *combo.key(), *part))
+        return len(listed) - len(same)
 
     @staticmethod
     def _resume(tasks: list[FieldTask], cursor: dict[str, Any] | None, full: bool, order: Any = None) -> tuple[int, int]:

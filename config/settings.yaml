@@ -45,6 +45,8 @@ alphas:
 # Datasets / data fields scope (Phase 3).
 datafields:
   combos: all                # every instrument / region / delay / universe from settings options
+  bulk: true                 # true = every market (region / delay / universe) in ONE request, checked against the
+                             # dataset list; what does not come whole is paged. false = always 50 fields a request
   order: targets             # name = regions in alphabetical order; targets = the regions I research first
                              # (the agent's targets, then where my alphas are, then USA delay 1)
 

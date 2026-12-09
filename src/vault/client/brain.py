@@ -78,8 +78,9 @@ class BrainClient:
 
     # -- public API -------------------------------------------------------------------------
 
-    def get(self, path: str, params: dict[str, Any] | None = None) -> requests.Response:
-        return self.request("GET", path, params)
+    def get(self, path: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None,
+            timeout: float | None = None) -> requests.Response:
+        return self.request("GET", path, params, headers=headers, timeout=timeout)
 
     def options(self, path: str) -> requests.Response:
         return self.request("OPTIONS", path)
@@ -107,8 +108,9 @@ class BrainClient:
         return resp
 
     def request(self, method: str, path: str, params: dict[str, Any] | None = None,
-                json: Any = None) -> requests.Response:
-        """Authenticated, throttled request with retries. Raises instead of returning errors."""
+                json: Any = None, headers: dict[str, str] | None = None, timeout: float | None = None) -> requests.Response:
+        """Authenticated, throttled request with retries. Raises instead of returning errors. `headers` are sent
+        with this request only (the API version lives in Accept); `timeout` replaces the configured one."""
         check_request(method, self.url(path), self.base_url, self.allow_simulation)
         retry = self.settings.retry
         attempts = 0
@@ -118,7 +120,7 @@ class BrainClient:
             with self._auth_lock:
                 self.auth.ensure()
             try:
-                resp = self._send(method, path, params=params, json=json)
+                resp = self._send(method, path, params=params, json=json, headers=headers, timeout=timeout)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 attempts += 1
                 if attempts > retry.network_max_retries:
@@ -179,6 +181,8 @@ class BrainClient:
         params: dict[str, Any] | None = None,
         auth: tuple[str, str] | None = None,
         json: Any = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> requests.Response:
         """One guarded, throttled, logged HTTP call. No retries, no auth handling."""
         url = self.url(path)
@@ -187,8 +191,8 @@ class BrainClient:
         started = self._clock()
         try:
             resp = self.session.request(
-                method, url, params=params, auth=auth, json=json,
-                timeout=self.settings.timeout_seconds, allow_redirects=False,
+                method, url, params=params, auth=auth, json=json, headers=headers,
+                timeout=timeout or self.settings.timeout_seconds, allow_redirects=False,
             )
         except requests.RequestException as exc:
             logger.warning("%s %s -> %s", method, _display(url, params), type(exc).__name__)
