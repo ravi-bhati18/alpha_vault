@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
+from collections import Counter
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -215,14 +217,18 @@ class Lanes:
             if self.e.explorer.ledger.hits(co.region, co.delay, field_id):
                 # a first look at this field showed a signal: my own patterns go there first
                 score, reason = score * float(self.e.c("explorer.signal_boost", 1.5)), f"{reason}; explorer signal"
+            # another installation prefers other data (variety.py); 1.0 when variety is off
+            taste = self.e.variety.taste("category", category) * self.e.variety.taste("dataset", dataset_id)
             out.append({"field_id": field_id, "type": ftype, "dataset_id": dataset_id, "category": category,
-                        "kind": guess_kind(field_id, description, category), "score": score * weight, "reason": reason,
+                        "kind": guess_kind(field_id, description, category), "score": score * weight * taste, "reason": reason,
                         "weight": weight})
         out.sort(key=lambda f: -f["score"])
         self._fields[key] = (self.e.clock(), out)
         return out
 
     def _fill_target(self, target: "Target", want: int, free_only: bool = False) -> int:
+        if str(self.c("style_plan", "all")) == "progressive":
+            return self._fill_progressive(target, want, free_only)
         co = target.combo
         free = self.e.platform.free_fields(co.region, co.delay, co.universe) if self.e.platform.free_enabled() else set()
         heavy = self.heavy_patterns(co.region)
@@ -290,6 +296,112 @@ class Lanes:
                 fields_used += 1
                 added += chosen
                 per_dataset[f["dataset_id"]] = per_dataset.get(f["dataset_id"], 0) + chosen
+        return added
+
+    def _fill_progressive(self, target: "Target", want: int, free_only: bool = False) -> int:
+        """One simulation per field, and a field earns the next one with its result (`lanes.style_plan: progressive`).
+
+        A new field gets ONE pattern, drawn by chance among the patterns the model rates for it. Only when a result
+        on the field reached `style_step_score` does it get another pattern, of another family, one at a time, up to
+        `style_max_per_field`. A field that stayed dull for `style_dull_tries` tries is left alone. New fields are
+        drawn by weight, not taken from the top of the list, and spread over datasets and data categories, so a
+        day's work is a portfolio of different data instead of every pattern on the same few fields."""
+        co = target.combo
+        v = self.e.variety
+        free = self.e.platform.free_fields(co.region, co.delay, co.universe) if self.e.platform.free_enabled() else set()
+        heavy = self.heavy_patterns(co.region)
+        max_per_field = max(1, int(self.c("style_max_per_field", 5)))
+        dull_tries = max(1, int(self.c("style_dull_tries", 1)))
+        step_score = float(self.c("style_step_score", 0.3))
+        min_p = float(self.c("style_min_predicted", 0.03))
+        quota = max(int(self.e.c("quota.simulations_per_day", 5000)), 1)
+        cap_dataset = float(self.e.c("research.max_share_per_dataset", 0.12)) * quota
+        per_dataset_cap = max(1, int(self.c("style_spread_per_dataset", 2)))
+        patterns = self.e.style.patterns(1, int(self.e.c("style.min_pattern_alphas", 5)), int(self.c("style_patterns", 300)),
+                                         int(self.c("style_max_operators", 16)))
+        if not patterns:
+            return 0
+        # what each field has had so far: tries, tries still waiting for a result, best |score|, families used
+        history: dict[str, dict[str, Any]] = {}
+        family_use: Counter = Counter()
+        for field_id, pattern, status, score in self.conn.execute(
+                "SELECT field_id, pattern, status, score FROM agent_candidates WHERE lane IN ('style', 'expand', 'nugget') "
+                "AND region = ? AND delay = ? AND universe = ? AND field_id IS NOT NULL", (co.region, co.delay, co.universe)):
+            h = history.setdefault(field_id, {"n": 0, "open": 0, "best": 0.0, "families": set()})
+            h["n"] += 1
+            h["open"] += status in ("queued", "running")
+            if status == "done" and score is not None:
+                h["best"] = max(h["best"], abs(float(score)))
+            if pattern:
+                h["families"].add(family(pattern))
+                family_use[family(pattern)] += 1
+        by_dataset = dict(self.conn.execute(
+            "SELECT dataset_id, COUNT(*) FROM agent_candidates WHERE (sim_day = ? OR status = 'queued') AND region = ? "
+            "GROUP BY 1", (self.e.today(), co.region)).fetchall())
+        follow, fresh = [], []
+        for f in self._usable_fields(target):
+            if free_only and f["field_id"] not in free:
+                continue
+            h = history.get(f["field_id"])
+            if h is None:
+                fresh.append(f)
+            elif h["open"] or h["n"] >= max_per_field:
+                continue                    # its result decides the next step / it had its share
+            elif h["best"] >= step_score:
+                follow.append(f)            # it showed something: one more pattern
+            elif h["n"] < dull_tries:
+                fresh.append(f)             # one form may simply not have fitted this kind of data
+        # Fields with a signal first, strongest first, but they take at most half of a fill: new data keeps coming.
+        follow.sort(key=lambda f: -history[f["field_id"]]["best"])
+        order = follow[: max(1, want // 2)] if follow else []
+        order += v.sample(fresh, [max(f["score"], 1e-6) for f in fresh], int(self.c("style_fields_per_fill", 40)) * 3)
+        added, per_dataset, per_category = 0, Counter(), Counter()
+        category_cap = max(2, want // 3)
+        for f in order:
+            if self._txn is not None:
+                self._txn.breathe()
+            if added >= want:
+                break
+            dataset_id, category = f["dataset_id"], f["category"]
+            if by_dataset.get(dataset_id, 0) + per_dataset[dataset_id] >= cap_dataset or per_dataset[dataset_id] >= per_dataset_cap \
+                    or per_category[category] >= category_cap:
+                continue
+            used = history.get(f["field_id"], {}).get("families", set())
+            is_free = f["field_id"] in free
+            options, weights = [], []
+            for p in patterns:
+                if p["template"] in heavy or json.loads(p["slot_types"] or '["MATRIX"]')[0] != f["type"]:
+                    continue
+                fam = family(p["template"])
+                if fam in used:
+                    continue                # two windows of one pattern are one idea, not two
+                expression = fill(p["template"], [f["field_id"]])
+                settings = dict(target.settings)
+                mine = (json.loads(p["settings_json"] or "{}")).get(co.region) or {}
+                if mine.get("neutralization") in target.neutralizations:
+                    settings["neutralization"] = mine["neutralization"]
+                if isinstance(mine.get("decay"), int):
+                    settings["decay"] = mine["decay"]
+                prob, _ = self.e.style.predict(expression, settings)
+                if prob is not None and prob >= min_p:
+                    options.append((prob, p["template"], expression, settings))
+                    # the model's rating, less for a family this target has used a lot, times this installation's taste
+                    weights.append(prob / math.sqrt(1.0 + family_use[fam]) * v.taste("form", fam))
+            for prob, template, expression, settings in v.sample(options, weights, 3):
+                settings, theme = self.e.platform.apply_theme(settings, dataset_id, co.region, co.delay, co.universe,
+                                                              sorted(target.neutralizations))
+                bonus = float(self.c("free_bonus", 5.0)) if is_free else 0.0
+                step = history.get(f["field_id"], {}).get("n", 0) + 1
+                if self.e.enqueue(expression, settings, stage="style", idea_id=None, target=target, field_id=f["field_id"],
+                                  dataset_id=dataset_id, priority=40 + 40 * prob + bonus + (10 if step > 1 else 0),
+                                  pattern=template, predicted=prob, theme=theme,
+                                  why=f"step {step} of at most {max_per_field} on this field"
+                                      + (": an earlier pattern showed a signal here" if step > 1 else ": a first pattern, drawn by chance")):
+                    added += 1
+                    per_dataset[dataset_id] += 1
+                    per_category[category] += 1
+                    family_use[family(template)] += 1
+                    break                   # one simulation per field and fill: the result decides the next
         return added
 
     # -- expand lane -------------------------------------------------------------------------

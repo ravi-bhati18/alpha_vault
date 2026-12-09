@@ -88,7 +88,7 @@ def exclusion_reason(field_id: str, description: str | None) -> str | None:
 
 
 def shortlist_fields(conn: sqlite3.Connection, target: "Target", dataset_id: str, limit: int,
-                     scorer: Any = None, tried: Any = None, family_tries: int = 2) -> list[dict[str, Any]]:
+                     scorer: Any = None, tried: Any = None, family_tries: int = 2, place: Any = None) -> list[dict[str, Any]]:
     """Usable fields of a dataset, at most two per name family. With a scorer (your field records,
     coverage, crowding, novelty, out-of-sample record of the category) the best scored come first;
     without one, the best covered.
@@ -96,7 +96,10 @@ def shortlist_fields(conn: sqlite3.Connection, target: "Target", dataset_id: str
     `tried(field_id) -> (simulations, signals)` is the coverage ledger. With it the list rotates: fields that
     showed a signal come first, then fields nobody tried; a field tried without a signal is left out, and so
     is a whole name family once `family_tries` of its members showed nothing. A second visit to a dataset
-    therefore sees other fields than the first."""
+    therefore sees other fields than the first.
+
+    `place(field_id) -> 0..1` is this installation's own order among fields (variety.py): with it the cut to
+    `limit` keeps other fields than on another installation, where the list would otherwise be identical."""
     co = target.combo
     rows = conn.execute(
         "SELECT field_id, type, description, coverage, user_count, alpha_count FROM datafields "
@@ -133,12 +136,14 @@ def shortlist_fields(conn: sqlite3.Connection, target: "Target", dataset_id: str
         out.append({"field_id": field_id, "type": field_type, "description": (description or "")[:110],
                     "coverage": coverage, "users": users, "alphas": alphas, "mine": field_id in mine,
                     "tried": n, "signal": bool(hits)})
-        if scorer is None and tried is None and len(out) >= limit:
+        if scorer is None and tried is None and place is None and len(out) >= limit:
             break
     if scorer is not None:
         for f in out:
             f["fit"], f["why"] = scorer(f)
-        out.sort(key=lambda f: (not f["signal"], -f["fit"]))
+        out.sort(key=lambda f: (not f["signal"], -f["fit"] * (0.5 + place(f["field_id"]) if place else 1.0)))
+    elif place is not None:
+        out.sort(key=lambda f: (not f["signal"], place(f["field_id"])))
     elif tried is not None:
         out.sort(key=lambda f: not f["signal"])
     out = out[:limit]
@@ -471,8 +476,10 @@ class Researcher:
         ledger = self.e.explorer.ledger
         rotate = (lambda name: (ledger.touched(co.region, co.delay, name), ledger.hits(co.region, co.delay, name))) \
             if self.c("rotate_fields", False) else None
+        variety = self.e.variety
         fields = shortlist_fields(self.conn, target, pick["dataset_id"], int(self.c("fields_shown", 120)), self.scorer(pick),
-                                  rotate, int(self.e.c("explorer.family_tries", 2)))
+                                  rotate, int(self.e.c("explorer.family_tries", 2)),
+                                  place=(lambda field_id: variety.place("field", field_id)) if variety.on else None)
         if len(fields) < 2:
             with Transaction(self.conn):
                 if rotate is None or len(shortlist_fields(self.conn, target, pick["dataset_id"], 3)) < 2:
@@ -657,6 +664,8 @@ class Researcher:
                 base *= 1.0 + float(self.c("theme_weight", 0.25)) * (theme - 1.0)
                 base *= weight      # a region playbook: verified datasets first, weak categories later
                 score = base * (0.4 + (prior if prior is not None else 3.0) / 5.0) * 0.5 ** sessions.get((dataset_id, co.region), 0)
+                # this installation's own preference (variety.py); 1.0 when variety is off
+                score *= self.e.variety.taste("dataset", dataset_id) * self.e.variety.taste("category", category)
                 if fresh_lead:           # the explorer found something here: worth a reasoned look
                     score *= 1.0 + lead_weight * min(lead, 2.0)
                 ranked.append({"target": target, "dataset_id": dataset_id, "name": name, "category": category,
@@ -819,9 +828,12 @@ class Researcher:
             f"SELECT field_id FROM datafields WHERE region = ? AND delay = ? AND universe = ? AND field_id IN "
             f"({', '.join('?' for _ in HELPER_FIELDS)})", (co.region, co.delay, co.universe, *HELPER_FIELDS))]
         n_hyp, n_expr = int(self.c("hypotheses_per_session", 6)), int(self.c("expressions_per_hypothesis", 5))
+        # `research.compact_prompts`: the same sections, each cut to what a model needs to plan. A free key counts
+        # tokens per minute and per day, and a small model reads a short prompt better than a long one.
+        compact = bool(self.c("compact_prompts", False))
         previous = self.conn.execute(
             "SELECT h.title, h.status, h.note FROM hypotheses h JOIN research_sessions s USING (session_id) "
-            "WHERE s.dataset_id = ? ORDER BY h.hyp_id DESC LIMIT 12", (pick["dataset_id"],)).fetchall()
+            "WHERE s.dataset_id = ? ORDER BY h.hyp_id DESC LIMIT ?", (pick["dataset_id"], 6 if compact else 12)).fetchall()
         lines = [
             f"TARGET: region {co.region}, universe {co.universe}, delay {co.delay}. Default settings: "
             f"neutralization {target.settings.get('neutralization')}, decay {target.settings.get('decay')}, "
@@ -829,7 +841,7 @@ class Researcher:
             "",
             f"DATASET: {pick['dataset_id']} - {ds[0] if ds else ''} (category {ds[2] if ds else ''}"
             f"{', ' + ds[3] if ds and ds[3] else ''})",
-            f"{(ds[1] if ds and ds[1] else '')[:900]}",
+            f"{(ds[1] if ds and ds[1] else '')[:400 if compact else 900]}",
             f"Why this dataset was chosen: {pick['why']}",
             "",
             "FIELDS (id | type | coverage | users on platform | alphas on platform | description | fit). "
@@ -839,11 +851,12 @@ class Researcher:
         ]
         free = self.e.platform.free_fields(co.region, co.delay, co.universe) if self.e.platform.free_enabled() else set()
         lines += [f"{'*' if f['mine'] else ''}{f['field_id']} | {f['type']} | {f['coverage']} | {f['users']} | "
-                  f"{f['alphas']} | {f['description']}" + (f" | {f['why']}" if f.get("why") else "")
+                  f"{f['alphas']} | {f['description'][:80] if compact else f['description']}"
+                  + (f" | {f['why']}" if f.get("why") and not compact else "")
                   + (" | free=yes" if f["field_id"] in free else "") for f in fields]
         lines += ["", f"HELPER FIELDS (price / volume, type MATRIX): {', '.join(helpers)}",
                   f"GROUP FIELDS: {', '.join(target.groups)}", "", "OPERATORS (name: definition)"]
-        lines += [f"{r[0]}: {((r[1] or '').splitlines() or [''])[0][:95]}" for r in self.conn.execute(
+        lines += [f"{r[0]}: {((r[1] or '').splitlines() or [''])[0][:56 if compact else 95]}" for r in self.conn.execute(
             "SELECT name, definition FROM operators ORDER BY category, name")]
         kinds = sorted({pb.guess_kind(f["field_id"], f["description"], pick["category"]) for f in fields})
         recipes = pb.prompt_lines(self.playbook, kinds)
@@ -859,7 +872,7 @@ class Researcher:
         public = [e for e in evidence if not e.startswith("  your alpha")]
         if public:
             lines += ["", "YOUR TRACK RECORD"] + public
-        lessons = self._lessons(pick["dataset_id"], pick["category"])
+        lessons = self._lessons(pick["dataset_id"], pick["category"], limit=6 if compact else 12)
         shown = {r[0] for r in self.conn.execute("SELECT lesson_id FROM lessons WHERE dataset_id = ? OR category = ?",
                                                  (pick["dataset_id"], pick["category"]))}
         query = f"{ds[0] if ds else ''} {(ds[1] if ds and ds[1] else '')[:400]} {' '.join(kinds)} " + \
@@ -886,6 +899,11 @@ class Researcher:
         docs = self.retriever.docs(query, int(self.c("docs_passages", 3)))
         if docs:
             lines += ["", "BRAIN LEARN PAGES (most relevant passages; platform guidance, not the user's results)"] + docs
+        angles = self.e.variety.lenses(pick["dataset_id"], co.region, self.e.today())
+        if angles:
+            lines += ["", "RESEARCH ANGLES FOR THIS SESSION (start from these two; many people study this dataset, and an "
+                          "idea everybody has is worth little. Another angle is welcome where the data clearly supports it)"]
+            lines += [f"- {a}" for a in angles]
         lines += ["", f"TASK: up to {n_hyp} hypotheses, up to {n_expr} expressions each, at most "
                       f"{self._max_operators()} operators per expression."]
         own = [e for e in evidence if e.startswith("  your alpha")]

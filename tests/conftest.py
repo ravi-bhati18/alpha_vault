@@ -102,6 +102,14 @@ def no_desktop_notifications(monkeypatch):
     return shown
 
 
+@pytest.fixture(autouse=True)
+def no_private_combos(monkeypatch):
+    """The SuperAlpha lab's optional private combo file is no part of the tests: with or without it on this
+    computer, the lab under test starts from the built-in combos."""
+    from vault.agent import superalpha
+    monkeypatch.setattr(superalpha, "EXTRA_COMBOS_FILE", "knowledge/no-such-file.yaml")
+
+
 @pytest.fixture
 def clock() -> FakeClock:
     return FakeClock()

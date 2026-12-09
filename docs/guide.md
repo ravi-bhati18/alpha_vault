@@ -65,14 +65,77 @@ not a platform rule: set it to what you consider "still works".
 
 ## LLM providers (optional)
 
-The research agent asks an LLM for hypotheses and for a review of the results. Providers are tried in the
-order of `research.providers` in `config/agent.yaml`: Claude through the Claude CLI (`vault llm login`), then
-services with free tiers (Gemini, Groq, OpenRouter, Cerebras), optionally a local model through Ollama. With
-none of them, the agent plans from `knowledge/playbook.yaml`. Keys go in the *Settings* tab or in `.env`; never
-in a config file. `vault llm status --test` makes one tiny call to each provider.
+The research agent asks an LLM for hypotheses and for a review of the results. This is the lane the agent
+leans on most: half of the day's simulations are kept for it. Providers are tried in the order of
+`research.providers` in `config/agent.yaml`: services with free keys (Gemini, Groq, OpenRouter, Cerebras),
+optionally a local model through Ollama. With none of them, the agent plans from `knowledge/playbook.yaml`.
+Keys go in the *Settings* tab or in `.env`; never in a config file. `vault llm status --test` makes one tiny
+call to each provider.
+
+Made for free keys:
+
+- **Several keys are better than one.** Each service has its own limit per minute and per day. The agent
+  spreads calls that come close together over the services, and when one says "rate limit" it rests for as long
+  as that service asks (often a few seconds), not for a quarter of an hour.
+- **Short prompts.** The plan prompt is cut to what a model needs, about half the tokens. A prompt that is
+  still too long for one service (some free keys count tokens per minute) goes to the next one, and the size is
+  remembered.
+- **The Claude CLI is not used.** `research.claude_cli: false` in `config/agent.yaml`. If you have a Claude plan
+  and want it, set it to `true` and add `{name: claude, type: claude_cli}` to the provider list.
+
+The switches are `research.free_pacing`, `research.compact_prompts` and `research.temperature`.
 
 What is sent to an LLM: descriptions of data fields and operators, your settings, and the results of the
 agent's own simulations. Use a provider only if you are comfortable with that.
+
+## Your own order of research
+
+Many people run this program. If all of them looked at the same data in the same order with the same forms,
+they would find the same alphas, and alphas that are correlated with everybody else's are worth little.
+
+So your installation draws one random number the first time the agent runs. It stays in your database and is
+sent nowhere. From it come your installation's own tastes: which data categories and datasets it likes a
+little more, which forms and which SuperAlpha filters it reaches for first, which member of a family of
+similar fields it tries, and two research angles it gives the LLM for every session ("flows", "surprises
+against expectations", ...). Results still decide what is followed up; the taste only decides where your
+research starts and which of two equal choices comes first. Every 30 days the tastes are drawn again, so
+nothing is avoided for ever.
+
+`variety.enabled`, `variety.strength` and `variety.rotate_days` in `config/agent.yaml`, or the *Settings* tab.
+
+## One step at a time
+
+A data field is not given every template at once. With `lanes.style_plan: progressive`:
+
+- a new field gets **one** simulation, with a pattern drawn by chance among those that fit it;
+- only a result earns the next one, with a pattern of another family, one at a time;
+- a field gets at most `lanes.style_max_per_field` (5) of them, and one that showed nothing is left alone;
+- new fields are drawn over all data categories and datasets instead of taken from the top of a list, so a day
+  of work is a spread of different data.
+
+The same cap of five holds for the nugget and expand lanes (`diversity.max_sims_per_field`). The LLM research
+lane tests a hypothesis with several expressions on its fields, so it has the wider cap of all lanes together
+(`diversity.max_sims_per_field_per_day`).
+
+## SuperAlpha lab
+
+The lab starts from five combo expressions of the platform's own Learn pages (equal weight, two `combo_a`
+modes, the information ratio, and one minus the highest correlation). Everything else is yours: the combos of
+your own SuperAlphas, those you submitted first (`superalpha.history_prefer_submitted`), and what the LLM
+writes from the Learn pages and your results. Its simulations go to *selections*: more filters per selection,
+thresholds anywhere near the usual values, freely drawn mixes of data categories, and a selection that
+overlaps an earlier one by more than 60 % is skipped (`superalpha.selection_variety: wide`,
+`superalpha.max_overlap`).
+
+If you have combo expressions of your own, put them in `knowledge/super_combos.yaml`:
+
+```yaml
+combos:
+  - expression: |-
+      stats = generate_stats(alpha);
+      ts_ir(stats.returns, 500)
+    rationale: Information ratio over two years.
+```
 
 ## Your own knowledge
 

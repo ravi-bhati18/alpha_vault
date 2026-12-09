@@ -54,6 +54,48 @@ class LLMQuota(LLMError):
         self.retry_in = retry_in
 
 
+class LLMTooLong(LLMError):
+    """The prompt is larger than this provider takes in one request (HTTP 413, a context limit, or a
+    tokens-per-minute limit smaller than the prompt). Waiting does not help: another provider must answer."""
+
+    cooldown = 30.0
+
+
+_SPAN = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)")
+_RETRY_IN = re.compile(r"(?:try again|retry|available again)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)", re.IGNORECASE)
+DAILY_WORDS = ("per day", "per-day", "perday", "daily", "requests per day", "tokens per day", "rpd", "tpd")
+
+
+def span_seconds(text: str | None) -> float | None:
+    """'7.66s', '2m59.56s', '1h2m', '350ms' or a plain number of seconds -> seconds; None when it is none of these."""
+    text = (text or "").strip().lower()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    parts = _SPAN.findall(text)
+    if not parts or _SPAN.sub("", text).strip():
+        return None
+    scale = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    return sum(float(n) * scale[unit] for n, unit in parts)
+
+
+def retry_hint(headers: Any, message: str) -> float | None:
+    """How long a service asks us to stay away after a rate limit, in seconds: its Retry-After header, the
+    'x-ratelimit-reset-*' headers some services send, or the 'try again in 7.2s' of its message. None = it did
+    not say."""
+    get = getattr(headers, "get", lambda _name: None)
+    waits = [span_seconds(get(name)) for name in ("Retry-After", "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens")]
+    found = _RETRY_IN.search(message or "")
+    if found:
+        waits.append(span_seconds(found.group(1).replace(" ", "")))
+    # The reset headers come with every answer; on a refusal the longest one is the limit that was hit.
+    waits = [w for w in waits if w is not None]
+    return max(waits) if waits else None
+
+
 class LLMUnavailable(LLMError):
     """Every provider in the chain is failing or cooling down."""
 
@@ -292,7 +334,10 @@ PRESETS: dict[str, dict[str, Any]] = {
     "groq": {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY",
              "key_url": "https://console.groq.com/keys",
              "prefer": [r"gpt-oss-120b", r"llama-3\.3-70b", r"kimi", r"qwen", r"llama.*70b", r"llama"],
-             "avoid": r"whisper|tts|guard|vision|safeguard|compound"},
+             "avoid": r"whisper|tts|guard|vision|safeguard|compound",
+             # the free key counts tokens per minute (about 8K on the day free_tier.py was checked): a longer
+             # prompt is refused whole, so it goes to another service. Learned again from the service's own answer.
+             "max_prompt_chars": 22000},
     "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
                    "key_url": "https://openrouter.ai/keys",
                    "prefer": [r"nemotron.*ultra.*:free$", r"gemma-[\d.]+-\d\d+b.*:free$", r"deepseek.*:free$", r"qwen.*:free$",
@@ -424,7 +469,11 @@ class OpenAICompat:
     def __init__(self, name: str, base_url: str, key_env: str = "", models: dict[str, str] | None = None,
                  prefer: list[str] | None = None, avoid: str = "", timeout_seconds: float = 300,
                  share_track_record: bool = False, key_url: str = "", session: Any = None,
-                 env: Callable[[str], str | None] | None = None):
+                 env: Callable[[str], str | None] | None = None, max_prompt_chars: int = 0,
+                 temperature: float | None = None, min_gap_seconds: float = 0.0):
+        self.max_prompt_chars = int(max_prompt_chars or 0)     # 0 = no limit known; learned when the service says "too large"
+        self.temperature = temperature                         # for JSON answers; None = 0.4
+        self.min_gap = float(min_gap_seconds or 0.0)           # the chain asks another provider first inside this gap
         self.name = name
         self.base_url = base_url.rstrip("/")
         self.key_env = key_env
@@ -483,12 +532,14 @@ class OpenAICompat:
         text = f"{self.name}: HTTP {resp.status_code} {message}".strip()
         if resp.status_code == 401 or (resp.status_code == 403 and not message):
             return LLMNotLoggedIn(f"{self.name}: key rejected (HTTP {resp.status_code}). Check {self.key_env} in .env.")
-        if resp.status_code in (402, 413, 429, 503, 529) or any(w in message.lower() for w in QUOTA_WORDS):
-            retry = resp.headers.get("Retry-After")
-            try:
-                wait = float(retry) if retry else None
-            except ValueError:
-                wait = None
+        low = message.lower()
+        if resp.status_code == 413 or any(w in low for w in ("request too large", "context length", "maximum context",
+                                                             "context window", "too many tokens", "reduce the length")):
+            return LLMTooLong(text)
+        if resp.status_code in (402, 429, 503, 529) or any(w in low for w in QUOTA_WORDS):
+            wait = retry_hint(resp.headers, message)
+            if wait is None and any(w in low for w in DAILY_WORDS):
+                wait = 3600.0        # a limit per day: asking again in a minute only burns the next provider's turn
             return LLMQuota(text, wait)
         return LLMError(text)
 
@@ -523,7 +574,8 @@ class OpenAICompat:
     def ask_json(self, system: str, prompt: str, schema: dict[str, Any], role: str = "plan") -> LLMReply:
         system = (f"{system}\n\nReply with ONE JSON object and nothing else. It must follow this JSON schema "
                   f"(same keys, same types):\n{json.dumps(schema, separators=(',', ':'))}")
-        text, model, usage, duration = self._complete(system, prompt, role, True, 0.4)
+        text, model, usage, duration = self._complete(system, prompt, role, True,
+                                                      0.4 if self.temperature is None else self.temperature)
         return LLMReply(conform(extract_json(text), schema), model, duration, usage.get("prompt_tokens"),
                         usage.get("completion_tokens"), self.name)
 
@@ -590,9 +642,13 @@ class OpenAICompat:
 class LLMChain:
     """Providers in order of preference. A failing provider cools down; the next one answers."""
 
-    def __init__(self, providers: list[Any], clock: Callable[[], float] = time.monotonic):
+    def __init__(self, providers: list[Any], clock: Callable[[], float] = time.monotonic, quota_base: float = 900.0):
         self.providers = providers
         self.clock = clock
+        # First rest after a limit the service gave no time for. 900 s suits a plan with a long window; a free key
+        # mostly hits its per-minute limit, where a minute is enough (`research.free_pacing`). Doubles per strike.
+        self.quota_base = float(quota_base)
+        self.last: dict[str, float] = {}       # when each provider was last asked (for its `min_gap`)
         self.cool: dict[str, float] = {}
         self.status: dict[str, dict[str, Any]] = {p.name: {"state": "untried", "detail": ""} for p in providers}
         self._strikes: dict[str, int] = {}
@@ -620,27 +676,52 @@ class LLMChain:
         (share_track_record). `on_error(provider, message)` is told about every failure."""
         return self._first(lambda provider: provider.ask_json(
             system, prompt + (private if private and getattr(provider, "share_track_record", False) else ""), schema, role),
-            skip, on_error)
+            skip, on_error, size=lambda provider: len(system) + len(prompt) + (
+                len(private) if private and getattr(provider, "share_track_record", False) else 0))
 
     def ask_text(self, system: str, prompt: str, role: str = "plan", *, web: bool = False, skip: set[str] | None = None,
                  on_error: Callable[[str, str], None] | None = None) -> LLMReply:
         """A plain-text answer from the first provider that can give one. `web`: a provider that can search the
         web does (reply.data["web"] says whether it could)."""
-        return self._first(lambda provider: provider.ask_text(system, prompt, role, web), skip, on_error)
+        return self._first(lambda provider: provider.ask_text(system, prompt, role, web), skip, on_error,
+                           size=lambda provider: len(system) + len(prompt))
+
+    def _in_turn(self, skip: set[str] | None) -> list[Any]:
+        """The ready providers; one that was asked less than its own `min_gap` ago goes to the end of the line, so
+        calls that come close together spread over the services instead of running into one per-minute limit."""
+        now = self.clock()
+        rested = lambda p: now - self.last.get(p.name, -1e9) >= float(getattr(p, "min_gap", 0.0) or 0.0)  # noqa: E731
+        ready = self.ready(skip)
+        return [p for p in ready if rested(p)] + [p for p in ready if not rested(p)]
 
     def _first(self, call: Callable[[Any], LLMReply], skip: set[str] | None,
-               on_error: Callable[[str, str], None] | None) -> LLMReply:
+               on_error: Callable[[str, str], None] | None, size: Callable[[Any], int] | None = None) -> LLMReply:
         problems = []
-        for provider in self.ready(skip):
+        for provider in self._in_turn(skip):
+            chars = size(provider) if size else 0
+            limit = int(getattr(provider, "max_prompt_chars", 0) or 0)
+            if limit and chars > limit:
+                # Not a failure of the provider: this one request is too big for it. No rest, no strike.
+                problems.append(f"{provider.name}: prompt of {chars:,} characters is over its {limit:,}")
+                continue
+            self.last[provider.name] = self.clock()
             try:
                 reply = call(provider)
             except LLMError as exc:
+                if isinstance(exc, LLMTooLong) and chars:
+                    # Remember the size it refused, a little lower: the next long prompt goes elsewhere at once.
+                    provider.max_prompt_chars = min(limit or chars, int(chars * 0.85))
+                    self.status[provider.name] = {"state": "ok", "detail": f"takes prompts up to about {provider.max_prompt_chars:,} characters"}
+                    problems.append(str(exc)[:160])
+                    if on_error:
+                        on_error(provider.name, str(exc))
+                    continue
                 self._strikes[provider.name] = self._strikes.get(provider.name, 0) + 1
                 wait = getattr(exc, "retry_in", None)
                 if wait is None:
-                    base = 900.0 if isinstance(exc, LLMQuota) else exc.cooldown
+                    base = self.quota_base if isinstance(exc, LLMQuota) else exc.cooldown
                     wait = min(base * 2 ** (self._strikes[provider.name] - 1), 3 * 3600.0)
-                self.cool[provider.name] = self.clock() + max(float(wait), 30.0)
+                self.cool[provider.name] = self.clock() + max(float(wait), 30.0 if self.quota_base >= 900.0 else 5.0)
                 state = ("needs setup" if isinstance(exc, LLMNotLoggedIn) else "out of quota" if isinstance(exc, LLMQuota)
                          else "error")
                 self.status[provider.name] = {"state": state, "detail": str(exc)[:240]}
@@ -661,18 +742,38 @@ DEFAULT_PROVIDERS = [{"name": "claude", "type": "claude_cli"}, {"name": "gemini"
                      {"name": "openrouter"}, {"name": "cerebras"}]
 
 
+def claude_cli_allowed(research_cfg: dict[str, Any] | None) -> bool:
+    """`research.claude_cli: false` leaves the Claude Code CLI out altogether: it is not asked and not offered."""
+    return (research_cfg or {}).get("claude_cli", True) is not False
+
+
+def default_providers(research_cfg: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """`research.providers`, or the built-in list when it is empty (without Claude where the CLI is switched off)."""
+    cfg = research_cfg or {}
+    listed = cfg.get("providers") or DEFAULT_PROVIDERS
+    if claude_cli_allowed(cfg):
+        return list(listed)
+    return [p for p in listed if not (isinstance(p, dict) and (p.get("type") == "claude_cli" or (
+        not p.get("type") and p.get("name") == "claude")))]
+
+
 def build_chain(research_cfg: dict[str, Any] | None, clock: Callable[[], float] = time.monotonic,
                 env_file: Path | None = None) -> LLMChain:
     """The provider chain described by `research.providers` in config/agent.yaml."""
     cfg = research_cfg or {}
     lookup = env_lookup(env_file)
     timeout = float(cfg.get("timeout_seconds", 600))
+    free = bool(cfg.get("free_pacing", False))          # tuned for free keys: short rests, calls spread out
+    gap = float(cfg.get("min_gap_seconds", 4.0 if free else 0.0))
+    temperature = cfg.get("temperature")
     providers: list[Any] = []
-    for item in cfg.get("providers") or DEFAULT_PROVIDERS:
+    for item in default_providers(cfg):
         if not isinstance(item, dict) or not item.get("name") or item.get("enabled") is False:
             continue
         name = str(item["name"])
         kind = item.get("type") or ("claude_cli" if name == "claude" else "openai_compat")
+        if kind == "claude_cli" and not claude_cli_allowed(cfg):
+            continue
         if kind == "claude_cli":
             models = {"plan": cfg.get("plan_model"), "review": cfg.get("review_model"), "triage": cfg.get("triage_model")}
             models = {k: v for k, v in {**models, **(item.get("models") or {})}.items() if v}
@@ -686,8 +787,11 @@ def build_chain(research_cfg: dict[str, Any] | None, clock: Callable[[], float] 
             name, base_url, item.get("key_env", preset.get("key_env", "")), item.get("models") or preset.get("models"),
             item.get("prefer") or preset.get("prefer"), item.get("avoid", preset.get("avoid", "")),
             float(item.get("timeout_seconds", min(timeout, 300))), bool(item.get("share_track_record", False)),
-            preset.get("key_url", ""), env=lookup))
-    return LLMChain(providers, clock)
+            preset.get("key_url", ""), env=lookup,
+            max_prompt_chars=int(item.get("max_prompt_chars", preset.get("max_prompt_chars", 0)) or 0),
+            temperature=float(temperature) if temperature is not None else None,
+            min_gap_seconds=float(item.get("min_gap_seconds", gap))))
+    return LLMChain(providers, clock, quota_base=60.0 if free else 900.0)
 
 
 def chain_signature(research_cfg: dict[str, Any] | None, env_file: Path | None = None) -> str:
@@ -698,5 +802,6 @@ def chain_signature(research_cfg: dict[str, Any] | None, env_file: Path | None =
     except OSError:
         stamp = 0.0
     cfg = research_cfg or {}
-    return json.dumps([cfg.get("providers"), cfg.get("plan_model"), cfg.get("review_model"), cfg.get("triage_model"), stamp],
+    return json.dumps([cfg.get("providers"), cfg.get("plan_model"), cfg.get("review_model"), cfg.get("triage_model"), stamp,
+                       cfg.get("claude_cli"), cfg.get("free_pacing"), cfg.get("temperature"), cfg.get("min_gap_seconds")],
                       sort_keys=True, default=str)

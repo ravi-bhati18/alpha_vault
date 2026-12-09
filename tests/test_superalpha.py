@@ -467,10 +467,20 @@ def test_combos_are_drawn_one_per_family(world, clock):
     from vault.agent.superalpha import combo_family
     engine = make_engine(world, clock)
     lab, conn = engine.superlab, world[0]
+    with db.Transaction(conn):       # four more ways of weighting, and three more windows of one of them
+        for expression in ("stats = generate_stats(alpha);\n1 / (0.0001 + ts_std_dev(stats.returns, 250))",
+                           "stats = generate_stats(alpha);\n1 / (0.05 + ts_mean(stats.turnover, 250))",
+                           "stats = generate_stats(alpha);\nts_entropy(stats.returns, 250)",
+                           "stats = generate_stats(alpha);\nmax(ts_ir(stats.returns, 60), 0) + 0.001",
+                           "combo_a(alpha, nlength = 120, mode = 'algo1')", "combo_a(alpha, nlength = 500, mode = 'algo1')",
+                           "combo_a(alpha, nlength = 250, mode = 'algo3')"):
+            conn.execute("INSERT INTO super_combos(expression, expr_key, source, rationale, created_at) VALUES (?, ?, 'llm', '', ?)",
+                         (expression, expr_key(expression), engine.now_iso()))
+    lab.audit_families()
     picked = lab.pick_combos("USA", 8)
     families = [combo_family(conn.execute("SELECT expression FROM super_combos WHERE combo_id = ?", (c,)).fetchone()[0]) for c in picked]
     assert len(picked) == 8 and len(set(families)) == 8
-    # the six builtin combo_a(alpha, nlength, mode) lines are one family: two are kept, the rest are twins
+    # the five combo_a(alpha, nlength, mode) lines are one family: two are kept, the rest are twins
     kept = [r[0] for r in conn.execute("SELECT expression FROM super_combos WHERE twin_of IS NULL AND enabled = 1")
             if combo_family(r[0]) == combo_family("combo_a(alpha, nlength = 250, mode = 'algo1')")]
     assert len(kept) == 2

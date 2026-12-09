@@ -205,16 +205,36 @@ def ask_claude(context: str, model: str, effort: str) -> list[dict[str, Any]]:
         raise ResearcherError("Claude's reply was not valid JSON.") from None
 
 
+def ask_providers(config: dict[str, Any]):
+    """The same question put to the provider list of the research lane (`research.providers`): free keys work."""
+    def ask(context: str, _model: str, _effort: str) -> list[dict[str, Any]]:
+        from vault.agent.llm import LLMError, build_chain
+        chain = build_chain(get_path(config, "research", {}) or {})
+        if not chain.providers:
+            raise ResearcherError("No AI provider is set up. Add a key on the Settings tab (AI providers).")
+        try:
+            reply = chain.ask_json(SYSTEM, context, SCHEMA, "plan")
+        except LLMError as exc:
+            raise ResearcherError(f"No AI provider answered: {str(exc)[:300]}") from None
+        return [i for i in ((reply.data or {}).get("ideas") or []) if isinstance(i, dict)]
+    return ask
+
+
 def ideate(conn: sqlite3.Connection, config: dict[str, Any], n: int | None = None,
-           directory: Path | None = None, ask=ask_claude) -> dict[str, Any]:
-    """Generate, validate and save new ideas. Returns a summary for the CLI / dashboard."""
+           directory: Path | None = None, ask=None) -> dict[str, Any]:
+    """Generate, validate and save new ideas. Returns a summary for the CLI / dashboard.
+    `llm.provider`: claude = one call to the Claude API (needs ANTHROPIC_API_KEY); providers = the research
+    lane's provider list."""
+    via = str(get_path(config, "llm.provider", "claude"))
+    if ask is None:
+        ask = ask_providers(config) if via == "providers" else ask_claude
     directory = directory or PROJECT_ROOT / "ideas"
     known = {r[0] for r in conn.execute("SELECT name FROM operators")}
     existing, _ = load_ideas(known, directory)
     n = n or int(get_path(config, "llm.ideas_per_call", 8))
     raw = ask(build_context(conn, existing, n), str(get_path(config, "llm.model", "claude-opus-5-5")),
               str(get_path(config, "llm.effort", "medium")))
-    source = f"claude_{datetime.now():%Y%m%d_%H%M%S}"
+    source = f"{'llm' if via == 'providers' else 'claude'}_{datetime.now():%Y%m%d_%H%M%S}"
     accepted, rejected = to_ideas(raw, known, existing, source)
     path = None
     if accepted:
@@ -222,7 +242,8 @@ def ideate(conn: sqlite3.Connection, config: dict[str, Any], n: int | None = Non
         doc = {"ideas": [{"id": i.id, "kind": i.kind, "hypothesis": i.hypothesis, "template": i.template,
                           **({"params": i.params} if i.params else {}), **({"fields": i.fields} if i.fields else {}),
                           **({"fixes": i.fixes} if i.fixes else {})} for i in accepted]}
-        path.write_text("# Written by the Claude researcher; validated against your operators.\n"
+        path.write_text(f"# Written by {'an AI provider' if via == 'providers' else 'the Claude researcher'}; "
+                        "validated against your operators.\n"
                         + yaml.safe_dump(doc, sort_keys=False, width=110, allow_unicode=True), encoding="utf-8")
     return {"requested": n, "received": len(raw), "accepted": [i.id for i in accepted], "rejected": rejected,
             "file": str(path) if path else None}

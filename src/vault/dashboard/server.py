@@ -31,8 +31,8 @@ from vault.agent.osmosis import OPEN as OSMOSIS_OPEN, lock_times, request_run as
 import re
 
 from vault.agent import free_tier
-from vault.agent.llm import (CLAUDE_MODELS, DEFAULT_PROVIDERS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, key_hint,
-                             url_slots,
+from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, key_hint,
+                             url_slots, claude_cli_allowed, default_providers,
                              write_env_key)
 from vault.agent.settings import EDITABLE, coerce, get_path, load_agent_config, load_file, load_overrides
 from vault.config import Settings, code_stamp
@@ -213,7 +213,7 @@ class Api:
                            "simulated": one("SELECT COUNT(*) FROM agent_candidates WHERE sim_day IS NOT NULL"),
                            "ready": one("SELECT COUNT(*) FROM agent_candidates WHERE verdict = 'ready'"),
                            "queued": one("SELECT COUNT(*) FROM agent_candidates WHERE status = 'queued'")},
-                "vault": vault, "jobs": jobs, "events": events, "ideate": self.ideate_status,
+                "vault": vault, "jobs": jobs, "events": events, "ideate": {**self.ideate_status, "via": str(get_path(cfg, "llm.provider", "claude"))},
                 "lanes": self.lanes_view(conn, cfg, today),
                 "platform": self.platform_view(conn, cfg, today),
                 "sync": self.sync_view(conn),
@@ -635,7 +635,8 @@ class Api:
         conn = self.conn()
         try:
             cfg = load_agent_config(conn, self.settings.root)
-            listed = get_path(cfg, "research.providers", None) or DEFAULT_PROVIDERS
+            listed = default_providers(get_path(cfg, "research", {}) or {})
+            claude_ok = claude_cli_allowed(get_path(cfg, "research", {}) or {})
             live = {p["name"]: p for p in ((self.heartbeat(conn).get("research") or {}).get("providers") or [])}
             used = dict(conn.execute("SELECT COALESCE(provider, 'claude'), COUNT(*) FROM llm_calls WHERE ok = 1 AND day = "
                                      "(SELECT MAX(day) FROM llm_calls) GROUP BY 1").fetchall())
@@ -672,7 +673,7 @@ class Api:
                    for n, p in PRESETS.items() if n not in names]
         free = [{"name": n, "key_url": PRESETS[n].get("key_url", ""), "listed": n in names}
                 for n in FREE_PRESETS if PRESETS[n].get("key_env")]
-        if "claude" not in names:
+        if "claude" not in names and claude_ok:
             presets.insert(0, {"name": "claude", "key_env": "", "key_url": "", "base_url": "Claude Code CLI on your plan"})
         def ready(preset: str | None) -> bool:      # every .env value the preset needs is there
             p = PRESETS.get(preset or "")

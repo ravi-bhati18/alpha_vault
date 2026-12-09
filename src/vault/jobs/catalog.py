@@ -162,8 +162,32 @@ def preferred_universes(conn: sqlite3.Connection) -> dict[tuple[str, int], str]:
         return {}
 
 
+def research_first(conn: sqlite3.Connection) -> dict[tuple[str, int], int]:
+    """(region, delay) -> place in line for the data-field download: the agent's own targets, then where my
+    alphas are (most first), then USA delay 1. The agent can start on those while the rest is still coming."""
+    order = list(preferred_universes(conn))
+    try:
+        order += [(str(r[0]), int(r[1])) for r in conn.execute(
+            "SELECT region, delay, COUNT(*) FROM alphas WHERE region IS NOT NULL AND delay IS NOT NULL "
+            "GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 8")]
+    except sqlite3.Error:
+        pass
+    order.append(("USA", 1))
+    place: dict[tuple[str, int], int] = {}
+    for key in order:
+        place.setdefault(key, len(place))
+    return place
+
+
+def task_order(place: dict[tuple[str, int], int] | None):
+    """Sort key for field tasks: by name (place None), or my research targets first."""
+    if place is None:
+        return lambda t: (0, t)
+    return lambda t: (place.get((t.region, t.delay), len(place)), t)
+
+
 def field_tasks(conn: sqlite3.Connection, regions: list[str] | None = None, only: str | None = None,
-                full: bool = False) -> list[FieldTask]:
+                full: bool = False, place: dict[tuple[str, int], int] | None = None) -> list[FieldTask]:
     """One task per dataset whose fields must be downloaded (every dataset with `full`)."""
     allowed = set(combos(conn, regions, only))
     prefer = preferred_universes(conn)
@@ -180,7 +204,7 @@ def field_tasks(conn: sqlite3.Connection, regions: list[str] | None = None, only
         copies = tuple(sorted(u for u in universes if u != ref))
         types = FIELD_TYPES if count > OFFSET_LIMIT - DATAFIELD_PAGE else ("",)   # type filter: unverified
         tasks += [FieldTask(region, delay, instrument, dataset_id, ref, t, count, copies) for t in types]
-    return sorted(tasks)
+    return sorted(tasks, key=task_order(place))
 
 
 def seconds_per_request(conn: sqlite3.Connection, jobs: tuple[str, ...] = ("datafields",),
@@ -237,11 +261,17 @@ class DatafieldsJob(_Scoped):
             local = self._fill_from_siblings()
             if local:
                 self.ctx.echo(f"datafields: {local:,} rows filled from a universe that is already synced (no requests)")
-        tasks = field_tasks(self.conn, _regions(self), self.ctx.only, full)
+        # `datafields.order: targets` (config/settings.yaml): the regions I research are downloaded first.
+        targets_first = str((getattr(self.ctx.settings, "datafields", None) or {}).get("order", "name")) == "targets"
+        place = research_first(self.conn) if targets_first else None
+        tasks = field_tasks(self.conn, _regions(self), self.ctx.only, full, place)
         if not tasks:
             self.ctx.echo("datafields: nothing to download, no dataset changed since its fields were synced")
             return
-        index, offset = self._resume(tasks, cursor, full)
+        if place:
+            self.ctx.echo("datafields: my research targets first (" + ", ".join(
+                f"{r} D{d}" for (r, d), _ in sorted(place.items(), key=lambda kv: kv[1])[:4]) + "), then the other regions")
+        index, offset = self._resume(tasks, cursor, full, task_order(place))
         pages = [max(1, math.ceil(t.field_count / DATAFIELD_PAGE)) for t in tasks]
         left = sum(pages[index:])
         self.ctx.echo(f"datafields: {len(tasks) - index:,} datasets to download, {left:,} requests, "
@@ -278,7 +308,7 @@ class DatafieldsJob(_Scoped):
             self.fetched(run, len(items or []))
 
     @staticmethod
-    def _resume(tasks: list[FieldTask], cursor: dict[str, Any] | None, full: bool) -> tuple[int, int]:
+    def _resume(tasks: list[FieldTask], cursor: dict[str, Any] | None, full: bool, order: Any = None) -> tuple[int, int]:
         """Where to continue. A normal run lists only what is still missing, so it starts at the top;
         a full pass lists everything and skips to the saved place."""
         saved = (cursor or {}).get("task")
@@ -286,7 +316,15 @@ class DatafieldsJob(_Scoped):
             return 0, 0
         keys = [t.key() for t in tasks]
         if saved not in keys:
-            return (bisect_left(keys, saved), 0) if full else (0, 0)
+            if not full:
+                return 0, 0
+            if order is None:
+                return bisect_left(keys, saved), 0
+            try:        # the saved dataset is gone: continue at the first task that comes after its place in line
+                mark = order(FieldTask(*saved))
+            except (TypeError, ValueError):
+                return 0, 0
+            return sum(1 for t in tasks if order(t) < mark), 0
         index = keys.index(saved)
         if full or all(k[:5] == saved[:5] for k in keys[:index]):
             return index, int(cursor.get("offset", 0))

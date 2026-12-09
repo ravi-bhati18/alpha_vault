@@ -1,5 +1,31 @@
 # Changes
 
+## 0.3.0
+
+Made for many people on free AI keys.
+
+- **Your own order of research.** Every installation draws one random number at its first run (kept in your
+  database, sent nowhere) and gets its own taste for data categories, datasets, forms and SuperAlpha filters,
+  and its own research angles for the LLM. Two people running the program no longer look at the same fields in
+  the same order.
+- **One step at a time.** A data field gets one simulation; only a result earns the next one, at most five. New
+  fields are drawn over all data categories instead of taken from the top of a list.
+- **The LLM research lane comes first** and works better on free keys: half of the day's simulations are kept
+  for it; prompts are about half as long; a provider that reports a rate limit rests for as long as it asks
+  instead of a quarter of an hour; a prompt too long for one provider goes to the next; calls that come close
+  together are spread over the providers. The Ideas tab asks your AI providers too.
+- **No Claude CLI.** The provider list starts with the free services. (It can be switched back on in
+  `config/agent.yaml`.)
+- **SuperAlpha lab.** It starts from five combo expressions of the platform's own Learn pages; the rest comes
+  from the combos of your own SuperAlphas (submitted ones first) and from the LLM. Selections are far more
+  varied. Your own combos can go in `knowledge/super_combos.yaml`.
+- **Downloads.** The data fields of the regions you research are downloaded first, so the agent can start
+  while the rest is still coming.
+- Fixed: the daily number of sign flips for earlier results was not counted in the first hours after midnight UTC.
+
+If you changed `config/agent.yaml` yourself, the update keeps your file and writes the new one next to it as
+`agent.yaml.new`: copy the settings you want from there.
+
 ## 0.2.0
 
 Alpha Vault is now an app you install.

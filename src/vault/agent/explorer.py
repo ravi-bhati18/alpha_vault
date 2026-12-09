@@ -358,6 +358,7 @@ class Explorer:
         tries, expand = int(self.c("family_tries", 2)), int(self.c("family_expand", 4))
         keep_rate = float(self.c("family_keep_rate", 0.34))
         ledger = self.ledger
+        variety = self.e.variety
         fields, info = self.pool(target)
         notes = self.e.team.notes(region, delay)       # what the scout said: (rating 0..1, form); unrated = 0.5
         rating = lambda m: notes[m.field_id][0] if m.field_id in notes else 0.5  # noqa: E731
@@ -405,9 +406,13 @@ class Explorer:
             if not deep and n_tried >= budget:
                 continue
             level = 2 if hits else 1 if not n_tried else 3 if n_tried >= tries else 1.5
-            best = min(fresh, key=lambda m: (-rating(m), -m.coverage, -m.users, m.field_id))
+            if variety.on:       # another installation starts a family at another member
+                best = min(fresh, key=lambda m: (-rating(m), variety.place("field", m.field_id), m.field_id))
+            else:
+                best = min(fresh, key=lambda m: (-rating(m), -m.coverage, -m.users, m.field_id))
             # A family whose earlier member is still being simulated comes last (only `deep` lets it in at all).
-            ds["queue"].append((int(waiting), 0 if level == 2 else level, -rating(best), -best.coverage, best.field_id, level, best))
+            line = variety.place("family", f"{dataset_id}|{best.family}") if variety.on else -best.coverage
+            ds["queue"].append((int(waiting), 0 if level == 2 else level, -rating(best), line, best.field_id, level, best))
         by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for ds in datasets.values():
             if not ds["queue"]:
@@ -416,7 +421,8 @@ class Explorer:
             # Fields the scout rated worth a look (2 or 3 of 3), best first; none while an earlier member is simulated.
             ds["marked"] = sorted((item for item in ds["queue"] if follow and not item[0] and -item[2] >= 0.6),
                                   key=lambda item: item[2:5])
-            ds["theta"] =self.e.rng.betavariate(1 + ds["hit"], 1 + max(ds["tried"] - ds["hit"], 0)) * ds["prior"]
+            ds["theta"] = (self.e.rng.betavariate(1 + ds["hit"], 1 + max(ds["tried"] - ds["hit"], 0)) * ds["prior"]
+                           * variety.taste("dataset", ds["id"]) * variety.taste("category", ds["category"]))
             by_category[ds["category"]].append(ds)
         if not by_category:
             return 0, True
@@ -493,7 +499,9 @@ class Explorer:
     def _first_look(self, f: Field, target: "Target", level: float, free_only: bool, scout: bool, boost: bool) -> bool:
         co = target.combo
         # The form used least so far comes first, so the shapes stay spread out over the fields.
-        options = sorted(self.templates(f.kind, free_only), key=lambda o: (self.usage[o[1]], self.e.rng.random()))
+        taste = self.e.variety.taste         # 1.0 when variety is off: then the least used form comes first, as before
+        options = sorted(self.templates(f.kind, free_only),
+                         key=lambda o: ((1 + self.usage[o[1]]) / taste("form", o[1]), self.e.rng.random()))
         options = self.e.team.arrange(options, f, target, free_only)      # the scout's pick, similar fields, forms on trial
         settings, theme = self.e.platform.apply_theme(dict(target.settings), f.dataset_id, co.region, co.delay,
                                                       co.universe, sorted(target.neutralizations))

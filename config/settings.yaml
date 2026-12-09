@@ -45,6 +45,8 @@ alphas:
 # Datasets / data fields scope (Phase 3).
 datafields:
   combos: all                # every instrument / region / delay / universe from settings options
+  order: targets             # name = regions in alphabetical order; targets = the regions I research first
+                             # (the agent's targets, then where my alphas are, then USA delay 1)
 
 # Scope used by `vault discover` for the single dataset / datafield page.
 discover:

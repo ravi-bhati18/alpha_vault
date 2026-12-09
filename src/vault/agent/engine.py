@@ -39,6 +39,7 @@ from vault.agent import style as style_mod
 from vault.agent.describe import Describer
 from vault.agent.lanes import LANED_STAGES, Lanes
 from vault.agent.team import Team
+from vault.agent.variety import Variety
 from vault.agent import regions
 from vault.agent.platform_rules import SUPPORT_FIELDS, Platform
 from vault.config import code_stamp
@@ -189,6 +190,7 @@ class Engine:
         self.retention = guard.RetentionBook()
         self.style: style_mod.Style | None = None
         self._style_stamp: str | None = None
+        self.variety = Variety(self)             # this installation's own order of research (off unless configured)
         self.lanes = Lanes(self)
         self.rules = load_rules()
         self.platform = Platform(self)
@@ -1596,8 +1598,11 @@ class Engine:
         if floor <= 0 or per_day <= 0 or not self.targets:
             return 0
         today = self.today()
-        done = self.conn.execute("SELECT COUNT(*) FROM agent_candidates WHERE lane = 'flip' AND substr(created_at, 1, 10) = ?",
-                                 (today,)).fetchone()[0]
+        # created_at is UTC and the quota day is not: count by the quota day (between midnight UTC and the start of
+        # the quota day the two dates differ, and today's number was not seen)
+        shift = f"{float(self.c('quota.day_utc_offset_hours', -5)):+.2f} hours"
+        done = self.conn.execute("SELECT COUNT(*) FROM agent_candidates WHERE lane = 'flip' AND date(created_at, ?) = ?",
+                                 (shift, today)).fetchone()[0]
         room = min(chunk, per_day - done)
         if room <= 0:
             return 0

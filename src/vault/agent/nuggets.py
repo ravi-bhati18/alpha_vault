@@ -136,10 +136,12 @@ class NuggetLane:
             use["all_neutralization"][neut] += n
         return use
 
-    def pick(self, items: list[Any], counts: Counter, key=lambda x: x, power: float = 1.0, quality=None) -> Any:
+    def pick(self, items: list[Any], counts: Counter, key=lambda x: x, power: float = 1.0, quality=None,
+             kind: str = "") -> Any:
         """Draw one item, weight quality / (1 + times used) ^ power: unused choices come first; with a
         `quality` function, choices that gave results come more often."""
-        weights = [(quality(key(i)) if quality else 1.0) / (1.0 + counts[key(i)]) ** power for i in items]
+        taste = self.e.variety.taste if kind else (lambda _k, _n: 1.0)       # this installation's own preference
+        weights = [(quality(key(i)) if quality else 1.0) * taste(kind, key(i)) / (1.0 + counts[key(i)]) ** power for i in items]
         if not any(w > 0 for w in weights):
             weights = [1.0] * len(items)
         return self.e.rng.choices(items, weights=weights, k=1)[0]
@@ -180,7 +182,8 @@ class NuggetLane:
                  or (len(fields) >= 2 and (n.get("pair") != "opposite" or partner_id))]
         if not forms:
             return None
-        form = self.pick(forms, use["nugget"], key=lambda n: n["id"], power=0.5, quality=self.quality("nugget", use))
+        form = self.pick(forms, use["nugget"], key=lambda n: n["id"], power=0.5, quality=self.quality("nugget", use),
+                         kind="nugget")
         if form.get("fields", 1) == 1:
             return fill(form["expr"], {"a": self.clean(first, bool(form.get("raw")))}), form, [first]
         if partner_id and form.get("pair") in ("opposite", "related", "any"):
@@ -210,12 +213,14 @@ class NuggetLane:
         neutralizations = sorted(target.neutralizations) or [target.settings.get("neutralization")]
         decays = [int(d) for d in (self.c("nugget_decays", [0, 2, 4, 8]) or [0])]
         blend_share = float(self.c("nugget_blend_share", 0.25))
+        taste = self.e.variety.taste
         added, tries = 0, 0
         while added < want and tries < want * 8:
             tries += 1
             # dataset: least used first, and from the least used data category
             dataset = rng.choices(datasets, weights=[
-                boost[d] / ((1.0 + use["dataset"][d]) * (1.0 + use["category"][category_of[d]]) ** 0.5) for d in datasets], k=1)[0]
+                boost[d] * taste("dataset", d) * taste("category", category_of[d])
+                / ((1.0 + use["dataset"][d]) * (1.0 + use["category"][category_of[d]]) ** 0.5) for d in datasets], k=1)[0]
             built = self.nugget(by_dataset[dataset], use)
             if built is None:
                 continue
@@ -238,7 +243,7 @@ class NuggetLane:
                     families[t.get("family", t["id"])] += use["template"][t["id"]]
                 template = self.pick(self.lib["templates"], Counter({t["id"]: families[t.get("family", t["id"])] + use["template"][t["id"]]
                                                                      for t in self.lib["templates"]}), key=lambda t: t["id"],
-                                     power=0.5, quality=self.quality("template", use))
+                                     power=0.5, quality=self.quality("template", use), kind="template")
             else:
                 template = blend
             for slot in ("d", "d2"):

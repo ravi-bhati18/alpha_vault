@@ -33,7 +33,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from vault.agent import regions, tools
-from vault.agent.llm import DEFAULT_PROVIDERS, LLMChain, LLMError, build_chain, chain_signature
+from vault.agent.llm import LLMChain, LLMError, build_chain, chain_signature, default_providers
 from vault.agent.platform_rules import SUPPORT_FIELDS
 from vault.agent.rag import Rag
 from vault.agent.style import HELPER_FIELDS
@@ -162,7 +162,7 @@ class Team:
         sig = chain_signature(cfg)
         if sig != self._chain_sig or role not in self.chains:
             self._chain_sig = sig
-            listed = [p for p in (cfg.get("providers") or DEFAULT_PROVIDERS) if isinstance(p, dict) and p.get("enabled") is not False]
+            listed = [p for p in default_providers(cfg) if isinstance(p, dict) and p.get("enabled") is not False]
             self.chains = {}
             for i, name in enumerate(ROLES):
                 turn = (i + 1) % len(listed) if listed and self.c("spread_providers", True) else 0

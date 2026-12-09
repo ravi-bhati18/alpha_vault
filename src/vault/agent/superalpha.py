@@ -75,65 +75,36 @@ GENERATE_STATS = ("drawdown", "hold_pnl", "hold_shares", "hold_value", "long_cou
 CATEGORIES = ("analyst", "broker", "earnings", "fundamental", "imbalance", "insiders", "institutions", "macro", "model",
               "news", "option", "other", "pv", "risk", "sentiment", "shortinterest", "socialmedia")
 
-# Combos everyone starts from: the doc examples, combo_a variants and blends (your history adds its own).
+# Combos everyone starts from: the Learn pages' own examples, nothing more. Everything else comes from the combos of
+# your own SuperAlphas (`_history_combos`), from the LLM, and from an optional private file of your own
+# (knowledge/super_combos.yaml, same shape: combos: [{expression, rationale}]).
 BUILTIN_COMBOS: list[tuple[str, str]] = [
-    ("1", "Equal weight: every selected alpha gets the same weight each day (the platform's benchmark line)."),
+    ("1",
+     "Equal weight: every selected alpha gets the same weight each day (the platform's benchmark line)."),
     ("combo_a(alpha, nlength = 250, mode = 'algo1')",
      "combo_a algo1 over 250 days: the platform's adaptive weighting, which favours alphas that are different."),
-    ("combo_a(alpha, nlength = 250, mode = 'algo2')", "combo_a algo2 over 250 days: adaptive weighting, second variant."),
-    ("combo_a(alpha, nlength = 250, mode = 'algo3')", "combo_a algo3 over 250 days: adaptive weighting, third variant."),
-    ("combo_a(alpha, nlength = 120, mode = 'algo1')", "combo_a algo1 over 120 days: adapts faster to recent performance."),
-    ("combo_a(alpha, nlength = 500, mode = 'algo1')", "combo_a algo1 over 500 days: slower, steadier weights."),
+    ("combo_a(alpha, nlength = 250, mode = 'algo2')",
+     "combo_a algo2 over 250 days: adaptive weighting, second variant."),
     ("stats = generate_stats(alpha);\nts_ir(stats.returns, 250)",
      "Weights each alpha by its information ratio over the last 250 days, so steadier alphas weigh more."),
-    ("stats = generate_stats(alpha);\nts_ir(stats.returns, 500)", "Information ratio over 500 days: slower, steadier weights."),
     ("stats = generate_stats(alpha);\ninnerCorr = self_corr(stats.returns, 500);\nic = if_else(innerCorr == 1.0, nan, innerCorr);\n"
      "maxCorr = reduce_max(ic);\n1 - maxCorr",
      "Down-weights each alpha by its highest correlation with the other selected alphas over 2 years, for diversity."),
-    ("p = combo_a(alpha, nlength = 250, mode = 'algo1');\nstats = generate_stats(alpha);\nq = ts_ir(stats.returns, 250);\n"
-     "0.33*p + 0.33*q + 0.33",
-     "Blend of combo_a algo1, the 250-day information ratio and equal weight, so no single scheme dominates."),
-    ("p = combo_a(alpha, nlength = 250, mode = 'algo1');\nstats = generate_stats(alpha);\n"
-     "ic = reduce_powersum(self_corr(stats.returns, 252), constant=2);\nq = ts_ir(stats.returns, 250)/ic;\nscale(p) + scale(q)",
-     "combo_a algo1 plus information ratio divided by crowding (sum of squared correlations with the others)."),
-    ("stats = generate_stats(alpha);\nr = ts_mean(stats.returns, 250);\ndd = ts_max(abs(stats.drawdown), 250);\nmax(r/dd, 0) + 0.001",
-     "Return-to-drawdown over the last year; alphas losing money get almost no weight."),
-    ("stats = generate_stats(alpha);\nts_ir(stats.returns, 125)", "Information ratio over the last half year: reacts faster."),
-    ("combo_a(alpha, nlength = 500, mode = 'algo2')", "combo_a algo2 over 500 days: slow, steady adaptive weights."),
-    ("stats = generate_stats(alpha);\nts_ir(stats.returns, 250) / (1 + ts_mean(stats.turnover, 120))",
-     "Information ratio penalised by each component's recent turnover, so cheap-to-trade components weigh more."),
-    ("p = combo_a(alpha, nlength = 250, mode = 'algo1');\nstats = generate_stats(alpha);\n"
-     "c = reduce_avg(self_corr(stats.returns, 250));\np * (1 - c)",
-     "combo_a algo1 scaled down for components that move with the others, to spread risk over distinct signals."),
-    ("stats = generate_stats(alpha);\n1 / (1 + reduce_powersum(self_corr(stats.returns, 250), constant=2))",
-     "Equal weight with a crowding penalty: the more a component correlates with the others, the less it weighs."),
-    ("stats = generate_stats(alpha);\nmax(ts_mean(stats.returns, 120) / ts_std_dev(stats.returns, 120), 0) + 0.01",
-     "Recent risk-adjusted momentum of each component; components in a losing stretch drop to a small weight."),
-    ("stats = generate_stats(alpha);\nts_ir(stats.returns, 250) * (1 - ts_max(abs(stats.drawdown), 250))",
-     "Information ratio reduced by each component's worst drawdown over the year."),
-    ("scale(combo_a(alpha, nlength = 250, mode = 'algo1')) + scale(combo_a(alpha, nlength = 120, mode = 'algo3'))",
-     "Blend of a slow algo1 and a fast algo3 adaptive combination, so neither horizon dominates."),
-    ("p = combo_a(alpha, nlength = 250, mode = 'algo1');\nstats = generate_stats(alpha);\n"
-     "q = ts_entropy(stats.returns, 250);\n0.5*p + 0.5*q",
-     "combo_a algo1 blended with the entropy of each component's returns (one of the best combos in my history)."),
-    # Added 2026-12-01: other weighting IDEAS, built only from operators the combos above already use on BRAIN.
-    ("stats = generate_stats(alpha);\n1 / (0.0001 + ts_std_dev(stats.returns, 250))",
-     "Inverse volatility: each component gets weight in proportion to how calm its returns were, so every one carries similar risk."),
-    ("stats = generate_stats(alpha);\n1 / (0.01 + ts_max(abs(stats.drawdown), 500))",
-     "Inverse of the worst drawdown over two years: components that have hurt the most weigh the least."),
-    ("stats = generate_stats(alpha);\n1 / (0.05 + ts_mean(stats.turnover, 250))",
-     "Inverse turnover: components that trade little weigh more, to keep the cost of the combination low."),
-    ("stats = generate_stats(alpha);\nif_else(ts_mean(stats.returns, 120) > 0, 1, 0.2)",
-     "Regime switch: a component with a positive half year keeps full weight, one in a losing stretch drops to a fifth."),
-    ("stats = generate_stats(alpha);\nmax(ts_ir(stats.returns, 60), 0) * max(ts_ir(stats.returns, 500), 0) + 0.001",
-     "Agreement of horizons: a component weighs much only when both its last quarter and its last two years were good."),
-    ("stats = generate_stats(alpha);\nmax(ts_ir(stats.returns, 500) - ts_ir(stats.returns, 60), 0) + 0.01",
-     "Recovery: components that are below their own long-run information ratio lately get more weight, betting they return to it."),
-    ("stats = generate_stats(alpha);\nts_mean(stats.returns, 60) / ts_std_dev(stats.returns, 250)",
-     "Recent return over long-run volatility, sign kept: components losing lately are held against, not just reduced."),
-    ("stats = generate_stats(alpha);\nts_entropy(stats.returns, 250)",
-     "Entropy of each component's returns alone: components whose returns are spread evenly, not driven by a few days, weigh more."),
 ]
+EXTRA_COMBOS_FILE = "knowledge/super_combos.yaml"
+
+
+def extra_combos(root: Any = None) -> list[tuple[str, str]]:
+    """Combos from the optional private file; an unreadable file counts as no file."""
+    import yaml
+    from vault.config import PROJECT_ROOT
+    path = (root or PROJECT_ROOT) / EXTRA_COMBOS_FILE
+    try:
+        items = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("combos") or []
+    except (OSError, yaml.YAMLError, AttributeError):
+        return []
+    return [(str(i["expression"]), str(i.get("rationale") or "")) for i in items if isinstance(i, dict) and i.get("expression")]
+
 
 # Property filters for the selection grammar: (template, values). {v} is the threshold.
 FILTERS: list[tuple[str, list[Any]]] = [
@@ -176,6 +147,18 @@ AUTHOR_RANKS = ["author_sharpe", "(1 - author_prod_correlation)", "author_fitnes
 _NUM = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
 _NOT_PROPS = frozenset({"own", "nan", "true", "false", "universe_size"})
 _SOURCE_ORDER = {"history": 0, "builtin": 1, "llm": 2, "focus": 3, "mutation": 4}
+
+
+def near(value: Any, template: str, rng: random.Random) -> Any:
+    """A threshold close to a listed one: 0.3 becomes something between 0.24 and 0.36, 600 something between 500
+    and 700. Names, equality tests and small whole numbers (a decay, a count of datasets) stay as they are."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or "==" in template or "=" in template.replace("==", ""):
+        return value
+    if isinstance(value, float):
+        return round(value * rng.uniform(0.8, 1.2), 2)
+    if value >= 100:
+        return int(round(value * rng.uniform(0.8, 1.2) / 50.0)) * 50
+    return value
 
 
 def expr_key(expression: str) -> str:
@@ -516,9 +499,19 @@ class SuperLab:
     def setup(self) -> None:
         now = self.e.now_iso()
         with Transaction(self.conn):
-            for expression, rationale in BUILTIN_COMBOS:
+            library = BUILTIN_COMBOS + extra_combos()
+            for expression, rationale in library:
                 self.conn.execute("INSERT OR IGNORE INTO super_combos(expression, expr_key, source, rationale, created_at) "
                                   "VALUES (?, ?, 'builtin', ?, ?)", (expression, expr_key(expression), rationale, now))
+            # A built-in combo of an earlier version that is no longer in the library is not drawn again.
+            keys = [expr_key(e) for e, _ in library]
+            marks = ", ".join("?" for _ in keys)
+            gone = [r[0] for r in self.conn.execute(
+                f"SELECT combo_id FROM super_combos WHERE source = 'builtin' AND enabled = 1 AND expr_key NOT IN ({marks})", keys)]
+            for combo_id in gone:
+                self.conn.execute("UPDATE super_combos SET enabled = 0 WHERE combo_id = ?", (combo_id,))
+                self.conn.execute("UPDATE super_candidates SET status = 'cancelled', error = 'its combo left the library' "
+                                  "WHERE combo_id = ? AND status = 'queued'", (combo_id,))
             for expression, n, mean in self._history_combos():
                 self.conn.execute("INSERT OR IGNORE INTO super_combos(expression, expr_key, source, rationale, created_at) "
                                   "VALUES (?, ?, 'history', ?, ?)",
@@ -671,19 +664,27 @@ class SuperLab:
         return picked[: int(self.c("auto_targets", 4))]
 
     def _history_combos(self) -> list[tuple[str, int, float]]:
-        rows = self.conn.execute("SELECT combo_code, is_sharpe, is_fitness FROM alphas WHERE type = 'SUPER' "
-                                 "AND combo_code IS NOT NULL AND is_sharpe IS NOT NULL").fetchall()
+        """The combos of my own SuperAlphas, best mean score first. `history_min_uses`: how many of my SuperAlphas
+        must share a combo (3 = only what I used again and again; 1 = every one). `history_prefer_submitted`: the
+        combos of SuperAlphas I submitted come before the ones I only simulated."""
+        rows = self.conn.execute("SELECT combo_code, is_sharpe, is_fitness, date_submitted IS NOT NULL FROM alphas "
+                                 "WHERE type = 'SUPER' AND combo_code IS NOT NULL AND is_sharpe IS NOT NULL").fetchall()
         groups: dict[str, list[float]] = defaultdict(list)
         text: dict[str, str] = {}
-        for code, sharpe, fitness in rows:
+        submitted: set[str] = set()
+        for code, sharpe, fitness, was_submitted in rows:
             key = expr_key(code)
             text.setdefault(key, code.replace("\r\n", "\n").strip())
             score = score_of(sharpe, fitness, *self._limits)
             if score is not None:
                 groups[key].append(score)
-        ranked = sorted(((text[k], len(v), sum(v) / len(v)) for k, v in groups.items() if len(v) >= 3),
-                        key=lambda x: -x[2])
-        return ranked[: int(self.c("history_combos", 12))]
+                if was_submitted:
+                    submitted.add(key)
+        least = max(1, int(self.c("history_min_uses", 3)))
+        first = bool(self.c("history_prefer_submitted", False))
+        ranked = sorted(((k, len(v), sum(v) / len(v)) for k, v in groups.items() if len(v) >= least),
+                        key=lambda x: (not (first and x[0] in submitted), -x[2]))
+        return [(text[k], n, mean) for k, n, mean in ranked[: int(self.c("history_combos", 12))]]
 
     def settings_profiles(self, region: str, delay: int) -> list[dict[str, Any]]:
         """Settings of your best SuperAlphas in the region (grouped), best first; else your regular alphas' settings."""
@@ -839,17 +840,25 @@ class SuperLab:
         pools = [self.alpha_pool()] if self.alpha_pool() != "mixed" else ["own", "others", "all"]
         literals = self._history_literals()
         usage = self._prop_usage(region, delay)
+        # `selection_variety: wide`: more filters per selection, thresholds anywhere near the listed ones instead of
+        # exactly on them, and category mixes drawn freely. Two people then hardly ever build the same selection.
+        wide = str(self.c("selection_variety", "normal")) == "wide"
+        taste = self.e.variety.taste
         added = 0
         for _ in range(n * 4):
             if added >= n:
                 break
             pool = self.rng.choice(pools)
             parts = []
-            for template, values in self._least_used(FILTERS, self.rng.choice([1, 2, 2, 3]), usage):
-                parts.append(template.format(v=self.rng.choice(values)))
+            for template, values in self._least_used(FILTERS, self.rng.choice([1, 2, 2, 3, 3, 4] if wide else [1, 2, 2, 3]), usage):
+                value = self.rng.choice(values)
+                parts.append(template.format(v=near(value, template, self.rng) if wide else value))
             roll = self.rng.random()
             if roll < 0.2:
-                cats = self.rng.choice(CATEGORY_UNIONS)
+                if wide and self.rng.random() < 0.6:
+                    cats = self.e.variety.sample(CATEGORIES, [taste("category", c) for c in CATEGORIES], self.rng.choice([2, 2, 3]))
+                else:
+                    cats = self.rng.choice(CATEGORY_UNIONS)
                 parts.append("(" + " || ".join(f'in(datacategories, "{c}")' for c in cats) + ")")
             elif roll < 0.35 and literals:
                 parts.append(self.rng.choice(literals))
@@ -867,7 +876,8 @@ class SuperLab:
             elif pool == "others":
                 parts.append("not(own)")
             core = " && ".join(parts)
-            rank = self.rng.choice(RANKS + (AUTHOR_RANKS if pool != "own" else []))
+            ranks = RANKS + (AUTHOR_RANKS if pool != "own" else [])
+            rank = self.rng.choices(ranks, weights=[taste("rank", r) for r in ranks], k=1)[0]
             expression = f"({core}) * {rank}" if rank else core
             if self.add_selection(region, delay, expression, source="template", rationale=None):
                 added += 1
@@ -886,7 +896,7 @@ class SuperLab:
         """k filters drawn without replacement, weight 1 / (1 + times its property was used)."""
         left, out = list(filters), []
         while left and len(out) < k:
-            weights = [1.0 / (1 + sum(usage[p] for p in selection_props(t))) for t, _ in left]
+            weights = [self.e.variety.taste("filter", t) / (1 + sum(usage[p] for p in selection_props(t))) for t, _ in left]
             pick = self.rng.choices(range(len(left)), weights=weights)[0]
             out.append(left.pop(pick))
             usage.update(selection_props(out[-1][0]))
