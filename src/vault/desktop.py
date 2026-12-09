@@ -181,9 +181,11 @@ def open_folder(path: Path) -> None:
 
 
 def run_installer(path: Path) -> bool:
-    """Start the downloaded Windows installer in update mode. It waits for this app to close, then replaces it."""
+    """Start the downloaded Windows installer in update mode. It waits for this app to close, then replaces it.
+    It starts in its own folder: a program whose working folder is the program folder keeps that folder in use,
+    and the installer could not replace it."""
     try:
-        subprocess.Popen([str(path), "/update"], close_fds=True,
+        subprocess.Popen([str(path), "/update"], close_fds=True, cwd=str(path.parent),
                          creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         return True
     except OSError:

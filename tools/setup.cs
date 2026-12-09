@@ -56,6 +56,10 @@ static class Setup
             else if (a == "/nostart") start = false;
             else if (a.StartsWith("/dir=")) { dir = Path.GetFullPath(arg.Substring(5).Trim('"')); named = true; }
         }
+        // Windows does not rename a folder that a running program has as its working folder. The app starts this
+        // setup for an update and its own working folder was the program folder, so setup inherited it and was
+        // itself what kept "the program folder in use". Setup works from the temp folder, wherever it was started.
+        try { Directory.SetCurrentDirectory(Path.GetTempPath()); } catch (Exception) { }
         // "Uninstall Alpha Vault.exe" removes the program it sits next to, wherever that was installed.
         string here = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         if (uninstall && !named && File.Exists(Path.Combine(here, Window))) dir = here;
@@ -110,18 +114,10 @@ static class Setup
                 Remove(fresh);
                 Remove(old);
                 Working(delegate { Extract(zip, fresh); });
-                if (Directory.Exists(dir))
-                {
-                    // A folder with a file in use cannot be renamed: either the whole old program moves away or nothing does.
-                    try { Directory.Move(dir, old); }
-                    catch (IOException)
-                    {
-                        Remove(fresh);
-                        throw new InvalidOperationException("the program folder is in use. Close Alpha Vault and stop the agent, then run setup again.");
-                    }
-                }
+                if (Directory.Exists(dir)) MoveAway(dir, old, fresh);
                 Directory.CreateDirectory(Path.GetDirectoryName(dir));
-                Directory.Move(fresh, dir);
+                if (Directory.Exists(dir)) MoveInto(fresh, dir);
+                else Directory.Move(fresh, dir);
                 Remove(old);
             }
         }
@@ -136,6 +132,54 @@ static class Setup
         if (start) Process.Start(new ProcessStartInfo(Path.Combine(dir, Window)) { WorkingDirectory = dir, UseShellExecute = false });
         else if (!Quiet) Say(Name + " " + version + " is installed. Start it from the Start menu or the desktop.", MessageBoxIcon.Information);
         return 0;
+    }
+
+    // The old program leaves as a whole: either all of it moves away or nothing does. A folder that some other
+    // program has as its working folder (a browser the app opened, a terminal) cannot be renamed although no file
+    // in it is in use: then its contents leave one by one and the folder itself stays. A file that really is in
+    // use stops the install, and what had moved comes back.
+    static void MoveAway(string from, string to, string fresh)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            try { Directory.Move(from, to); return; }
+            catch (IOException) { Thread.Sleep(700); }
+            catch (UnauthorizedAccessException) { Thread.Sleep(700); }
+        }
+        List<string[]> moved = new List<string[]>();
+        try
+        {
+            Directory.CreateDirectory(to);
+            foreach (string entry in Directory.GetFileSystemEntries(from))
+            {
+                string target = Path.Combine(to, Path.GetFileName(entry));
+                MoveEntry(entry, target);
+                moved.Add(new string[] { entry, target });
+            }
+        }
+        catch (Exception)
+        {
+            for (int i = moved.Count - 1; i >= 0; i--)
+            {
+                try { MoveEntry(moved[i][1], moved[i][0]); } catch (Exception) { }
+            }
+            try { Directory.Delete(to); } catch (Exception) { }          // only when it is empty again
+            Remove(fresh);
+            throw new InvalidOperationException("a file of the program is in use. Close Alpha Vault and stop the agent " +
+                                                "(and a sync that is running), then run setup again.");
+        }
+    }
+
+    static void MoveInto(string from, string to)
+    {
+        foreach (string entry in Directory.GetFileSystemEntries(from)) MoveEntry(entry, Path.Combine(to, Path.GetFileName(entry)));
+        Remove(from);
+    }
+
+    static void MoveEntry(string from, string to)
+    {
+        if (Directory.Exists(from)) Directory.Move(from, to);
+        else File.Move(from, to);
     }
 
     static string ReadVersion(ZipArchive zip)

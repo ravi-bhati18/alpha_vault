@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.2
+
+- **Fixed: "Check for updates" on Windows stopped with "the program folder is in use".** The app started the
+  installer from inside its own program folder, and Windows does not replace a folder a running program works
+  in: the installer itself was what kept it in use. The installer now works from the temp folder, the app no
+  longer sits in its program folder, and a browser that was opened by an older version (and still has that
+  folder as its own) no longer stops an update either.
+- If an update of 0.3.0 or 0.3.1 stopped with that message: press **Check for updates** again. This version's
+  installer gets through.
+
 ## 0.3.1
 
 - **Sync data is minutes, not hours.** The data fields of a market (region, delay, universe) now come in one

@@ -80,6 +80,15 @@ def prepare() -> Path | None:
     resources = bundle_dir() / RESOURCES
     if (resources / "VERSION").is_file():
         seed(resources, home)
+    # The shortcut starts the app inside its program folder. Everything it starts in turn (the browser, a sync,
+    # the installer of an update) would inherit that, and Windows cannot replace a folder some program works in.
+    # (A command typed in a terminal somewhere else keeps its folder: file names given to it are relative to it.)
+    try:
+        here, program = Path.cwd().resolve(), Path(sys.executable).resolve().parent
+        if here == program or program in here.parents:
+            os.chdir(home)
+    except OSError:
+        pass
     # A child process is started as "<program> -m vault.cli <command>" everywhere in the program. The installed
     # program is the command line itself, so those two words are dropped.
     if sys.argv[1:3] == ["-m", "vault.cli"]:
