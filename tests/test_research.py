@@ -350,3 +350,23 @@ def test_the_plan_prompt_names_what_was_simulated_and_a_refusal_says_why(researc
         assert researcher._queue({"expr": "ts_backfill(turn1, 120)", "decay": -1}, target, "ds1", hyp_id, 1) == "already simulated"
         long = "rank(" * 20 + "ts_backfill(dull1, 120)" + ")" * 20
         assert "too many operators" in researcher._queue({"expr": long, "decay": -1}, target, "ds1", hyp_id, 1)
+
+
+def test_my_direction_goes_into_the_plan_the_review_and_the_session(research_world, clock):
+    from vault.agent import directions
+
+    conn = research_world[0]
+    with db.Transaction(conn):
+        did = directions.add(conn, "Low turnover alphas that hold for weeks", "2026-11-16T12:00:00+00:00")
+        paused = directions.add(conn, "Something I paused for now", "2026-11-16T12:00:00+00:00")
+        directions.set_status(conn, paused, "paused", "2026-11-16T12:00:00+00:00")
+    llm = FakeLLM()
+    engine = make(research_world, clock, llm)
+    engine.run(max_sims=300, stop_when_idle=True)
+    plan = next(prompt for kind, _, prompt in llm.calls if kind == "plan")
+    assert "THE USER'S RESEARCH DIRECTION" in plan and "Low turnover alphas that hold for weeks" in plan
+    assert "Something I paused" not in plan
+    assert "Low turnover alphas that hold for weeks" in next(prompt for kind, _, prompt in llm.calls if kind == "review")
+    assert conn.execute("SELECT direction_id FROM research_sessions").fetchone()[0] == did
+    mine = {d["direction_id"]: d for d in directions.view(conn)}
+    assert mine[did]["sessions"] == 1 and mine[did]["simulated"] > 0 and mine[paused]["sessions"] == 0

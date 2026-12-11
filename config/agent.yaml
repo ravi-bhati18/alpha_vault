@@ -634,3 +634,35 @@ superalpha:
     combo_variants: 1             # diversity combos (self_corr based)
     max_components: 1000
     stale_days: 3                 # a focus with no progress for this long is stopped
+
+# Code mode (docs/codemode.md): research sessions in which a model writes small programs instead of a plan.
+# Each step is one program; it runs in the vault's own sandbox (no import, no file, no network) against
+# read-only research tools, may ask for simulations, and may keep functions it wrote as its own tools.
+codemode:
+  enabled: true
+  auto_sessions_per_day: 0       # 0 = only the sessions I start on the Code mode tab; above 0 the agent starts them itself
+  max_steps: 12                  # programs (LLM calls) per session
+  max_sims: 40                   # simulations per session; they count in the day's quota like any other
+  sims_per_step: 10
+  max_llm_calls_per_day: 60      # its own budget, apart from research.max_llm_calls_per_day
+  wait_minutes: 90               # how long a session waits for its simulations before it goes on without them
+  max_ops: 400000                # a program's budget: interpreter steps ...
+  max_seconds: 20                # ... and seconds
+  max_output: 6000               # characters of printed output kept per step
+  sql_rows: 300                  # rows one query of a program may return
+  max_tools: 40                  # functions the model may keep
+  notes_as_lessons: true         # a finished session's notes are read by later research plans
+
+# AQP lab (docs/aqp.md): suggests which of my alphas to tag for the Alpha Quality Project competition and
+# writes their descriptions. It reads this vault only; tagging and pasting stay manual steps on the platform.
+# region and max_tags are from the platform's announcement of the cycle ("Tag your best USA Alphas (max 3)").
+# TODO(owner): everything else about eligibility is in the competition's FAQ (it needs your BRAIN sign-in):
+# paste the FAQ on the AQP tab and set the pool there.
+aqp:
+  region: USA
+  max_tags: 3
+  statuses: [ACTIVE, UNSUBMITTED]   # the pool: submitted alphas, and unsubmitted ones without a failed check
+  only_this_cycle: false            # true = only alphas created or submitted inside the cycle's dates
+  delay: null                       # 0 or 1 to narrow the pool
+  shortlist: 12                     # alphas a model reads per suggestion
+  idea_weight: 0.5                  # share of the score that is the model's judgement of the idea (the rest is measured)

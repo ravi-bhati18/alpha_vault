@@ -113,7 +113,7 @@ To build the app of your own system: `python -m pip install -e ".[build]"`, then
 ```
 src/vault/client/      HTTP client: allow-list, throttle, login, retries
 src/vault/jobs/        sync jobs (settings, operators, datasets, data fields, alphas, diversity, ...)
-src/vault/agent/       the alpha agent: research, lanes, overfitting guard, SuperAlpha, robustness and Osmosis labs
+src/vault/agent/       the alpha agent: research, code mode, lanes, overfitting guard, SuperAlpha, robustness, Osmosis and AQP labs
 src/vault/dashboard/   the local dashboard (one page, standard library server)
 src/vault/desktop.py   the window of the installed app; bootstrap.py finds its folders
 src/vault/update.py    version and updates of an installed copy

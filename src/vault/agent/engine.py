@@ -39,6 +39,7 @@ from vault.agent import style as style_mod
 from vault.agent.describe import Describer
 from vault.agent.lanes import LANED_STAGES, Lanes
 from vault.agent.team import Team
+from vault.agent.codemode import CodeMode
 from vault.agent.variety import Variety
 from vault.agent import regions
 from vault.agent.platform_rules import SUPPORT_FIELDS, Platform
@@ -251,6 +252,7 @@ class Engine:
         self.fix_notes: Counter = Counter()      # why an alpha got no fix (this run)
         self.scheduler = Scheduler(self)         # which work gets a slot; keeps the queues full
         self.quality = quality_mod.Quality(self) # margin and turnover: is the return thin per dollar traded?
+        self.codemode = CodeMode(self)           # sessions in which a model writes programs (docs/codemode.md)
         self.team = Team(self)                   # scout, smith, coach: LLM roles in worker threads, never in the way
         self.loop_stats = {"loops": 0, "ms": 0.0, "max_ms": 0.0, "starved": 0}   # is the queue ever the reason a slot waits?
         self._flip_at = -1e18
@@ -2093,6 +2095,7 @@ class Engine:
             "fixes": {"today": self._fixes["today"] if self._fixes else None, "not_fixed": dict(self.fix_notes)},
             "quality": self.quality.summary(), "flips": dict(self.flips),
             "team": self.extra(self.team.summary) or {"enabled": False, "error": "see logs/"},
+            "code": self.extra(self.codemode.summary) or {"enabled": False, "error": "see logs/"},
             "loop": {**self.loop_stats, "extra_errors": sum(self.extra_errors.values())}}))
 
     def notify(self, title: str, text: str) -> None:
@@ -2216,6 +2219,7 @@ class Engine:
             if self.researcher is not None:
                 researching = self.researcher.step()
             self.extra(self.team.step)       # starts or applies an LLM call of a team role; never waits for one
+            researching = bool(self.extra(self.codemode.step)) or researching      # one step of a code-mode session
             self.extra(self.flip_backlog)    # earlier strongly negative results whose sign was never turned
             # The other lanes fill first; the explorer then tops the counted queue up and keeps free first looks ready.
             researching = bool(self.scheduler.top_up()) or researching

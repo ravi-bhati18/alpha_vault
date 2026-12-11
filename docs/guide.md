@@ -29,7 +29,8 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 | Tab | What it is for |
 | --- | --- |
 | Overview | Today's simulations, the funnel, the data vault with **Sync data** and **Sync alphas**. (The **Sync** button at the top of every tab does both.) |
-| Research | Where the agent works: region, delay, primary universe, testing universes, data categories. Start, pause, stop. |
+| Research | Your research direction (what you want researched, in your own words), and where the agent works: region, delay, primary universe, testing universes, data categories. |
+| Research: Code mode | Sessions in which the model researches with small programs and builds its own tools; see `docs/codemode.md`. |
 | Research: First looks | First looks at data fields never simulated: coverage per data category, signals found, the AI team. |
 | Research: Idea library | The idea templates in use. |
 | Alphas | Opens on *Ready to submit*: alphas that passed everything the agent can check (correlation is checked when you press the button). The list at the top switches to every other stage: being screened, tests in your other universes, queued, failed. |
@@ -37,6 +38,7 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 | SuperAlpha | The SuperAlpha lab: selections counted with Run Selection, combos, simulations. |
 | SPC | A prompt library and an output checker for the Systematic Prediction Challenge; see `docs/spc.md`. |
 | Osmosis | Which of your submitted alphas get Osmosis points, and how many. It suggests; it writes only after you type a confirmation. See `docs/osmosis.md`. |
+| AQP | Which of your alphas to tag for the Alpha Quality Project competition, with a description for each. It only suggests; see `docs/aqp.md`. |
 | Settings | The agent's settings and optional LLM keys. Values set here override `config/agent.yaml`. |
 
 What the agent did and why (the log) is at the end of *Overview*.
@@ -85,6 +87,20 @@ is a *parent* alpha without statistics of its own plus one *child* alpha per reg
 
 The author could not run a Region Agnostic simulation against the live platform. The rules above are the
 platform's Learn page ("Region Agnostic Alpha"); what the platform answers is shown as it comes.
+
+## Your research direction and code mode
+
+On the **Research** tab you can tell the agent what to look for: "low turnover alphas on fundamentals that hold
+for weeks", "analyst revisions, no price reversal". While a direction is active, every research plan and review
+follows it, and the table under the box shows what came of it. Pause it, close it, or add another; several take
+turns.
+
+**Code mode** (Research > Code mode) is research done with programs. You give a session a goal; the model then
+works in steps, and each step is a small program that runs on your computer: it reads the fields of the target
+and what was already simulated, counts and compares, checks expressions and asks for simulations, and reads the
+results before it writes the next step. Functions it finds useful it keeps as its own tools for later sessions.
+The programs run in a sandbox (no import, no file, no network, limits on steps and seconds), read research tables
+only, and their simulations count like any others. Both need an LLM provider. More in `docs/codemode.md`.
 
 ## LLM providers (optional)
 

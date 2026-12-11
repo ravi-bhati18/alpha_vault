@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from vault.agent import regions
+from vault.agent import directions
 from vault.agent import playbook as pb
 from vault.agent.llm import LLMChain, LLMError, LLMReply
 from vault.agent.retrieval import Retriever
@@ -387,8 +388,9 @@ class Researcher:
 
     def calls_today(self) -> int:
         """Answered calls today. Failed calls cost nothing and must not use up the budget."""
-        return self.conn.execute("SELECT COUNT(*) FROM llm_calls WHERE day = ? AND ok = 1 AND purpose NOT LIKE 'team:%'",
-                                 (self.e.today(),)).fetchone()[0]      # the AI team has its own budget
+        return self.conn.execute("SELECT COUNT(*) FROM llm_calls WHERE day = ? AND ok = 1 AND purpose NOT LIKE 'team:%' "
+                                 "AND purpose NOT IN ('code', 'aqp')",      # the AI team, code mode and the labs: own budgets
+                                 (self.e.today(),)).fetchone()[0]
 
     def _over_cap(self) -> set[str]:
         """Providers that reached their own daily cap (`max_calls_per_day` in research.providers)."""
@@ -513,7 +515,8 @@ class Researcher:
                     self._exhausted[(pick["dataset_id"], co.region)] = self.e.clock()
             return True
         prompt, private = self._plan_prompt(pick, fields)
-        self._start("plan", SYSTEM_PLAN, prompt, PLAN_SCHEMA, {"pick": pick, "fields": fields}, private)
+        self._start("plan", SYSTEM_PLAN, prompt, PLAN_SCHEMA,
+                    {"pick": pick, "fields": fields, "direction_id": getattr(self, "_plan_direction", None)}, private)
         return True
 
     def scorer(self, pick: dict[str, Any]) -> Any:
@@ -856,6 +859,8 @@ class Researcher:
         # `research.compact_prompts`: the same sections, each cut to what a model needs to plan. A free key counts
         # tokens per minute and per day, and a small model reads a short prompt better than a long one.
         compact = bool(self.c("compact_prompts", False))
+        direction = directions.pick(self.conn)        # what I asked for on the Research tab, one direction per session
+        self._plan_direction = direction["direction_id"] if direction else None
         previous = self.conn.execute(
             "SELECT h.title, h.status, h.note FROM hypotheses h JOIN research_sessions s USING (session_id) "
             "WHERE s.dataset_id = ? ORDER BY h.hyp_id DESC LIMIT ?", (pick["dataset_id"], 6 if compact else 12)).fetchall()
@@ -868,6 +873,7 @@ class Researcher:
             f"{', ' + ds[3] if ds and ds[3] else ''})",
             f"{(ds[1] if ds and ds[1] else '')[:400 if compact else 900]}",
             f"Why this dataset was chosen: {pick['why']}",
+            *directions.plan_lines(direction["text"] if direction else None),
             "",
             "FIELDS (id | type | coverage | users on platform | alphas on platform | description | fit). "
             "Fields marked * are already in your submitted alphas; prefer new ones. 'fit' ranks fields for a new, "
@@ -1042,10 +1048,10 @@ class Researcher:
             self._card(dataset_id, max(1, min(5, int(view.get("prior") or 3))), view.get("mechanism"), view.get("horizon"),
                        skip=0 if worth else 1, reason=None if worth else "researcher: no plausible mechanism")
         session_id = self.conn.execute(
-            "INSERT INTO research_sessions(region, delay, universe, dataset_id, status, why, thesis, created_at, updated_at, planner) "
-            "VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
+            "INSERT INTO research_sessions(region, delay, universe, dataset_id, status, why, thesis, created_at, updated_at, "
+            "planner, direction_id) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
             (co.region, co.delay, co.universe, dataset_id, pick["why"], view.get("mechanism"), now, now,
-             ctx.get("planner"))).lastrowid
+             ctx.get("planner"), None if ctx.get("planner") == "playbook" else ctx.get("direction_id"))).lastrowid
         queued, rejected, hyps, refused = 0, [], [], []
         for hyp in (data.get("hypotheses") or []) if worth else []:
             hyp_id = self.conn.execute(
@@ -1179,6 +1185,7 @@ class Researcher:
         lessons = self._lessons(session["dataset_id"], category[0] if category else "", limit=8, ids=True)
         if lessons:
             lines += ["EARLIER LESSONS (vote supported / contradicted where these results speak to one)"] + lessons
+        lines += directions.review_lines(directions.text_of(self.conn, session["direction_id"]))
         return "\n".join(lines)
 
     def _apply_review(self, data: dict[str, Any], ctx: dict[str, Any]) -> None:

@@ -1,5 +1,32 @@
 # Changes
 
+## 0.5.0
+
+- **Code mode (Research > Code mode).** A new way for the agent to research: the model works in steps, and each
+  step is a small program that runs on your computer against the vault. A program can read the data fields of the
+  target, the operators and everything the agent has already simulated, count and rank with its own code, check
+  expressions and ask for simulations; the results are in front of the model when it writes the next step. A
+  function it wants again it keeps: the agent builds its own tools, and the tab lists them with their source
+  (switch one off or delete it there). The programs run in the vault's own sandbox: a small part of Python with
+  no import, no file and no network, a budget of steps and seconds, and read-only access to research tables.
+  Simulations pass the same gates as all others and count in the day's simulations. You start a session with a
+  goal in your own words; `codemode.auto_sessions_per_day` lets the agent start them itself. See `docs/codemode.md`.
+- **My research direction (Research tab).** Type what you want researched, for example "low turnover alphas on
+  fundamentals that hold for weeks". While a direction is active, every research plan, every review and every
+  code-mode session follows it, and the table under the box shows what was done under it: sessions, simulations,
+  finalists, best Sharpe, average turnover. Several directions take turns. A direction needs an LLM provider.
+- **AQP lab (new tab).** For the Alpha Quality Project competition: it suggests which of your alphas to tag and
+  writes the description of each (Idea / Rationale for data used / Rationale for operators used). It takes your
+  alphas that fit the pool you set, ranks each inside that pool on what was measured, has a model you allowed to
+  see your alphas rate the idea behind the best dozen, and picks different ideas. It reads the vault only: no
+  platform call, nothing changed there; tagging and pasting stay yours. The competition's FAQ needs your BRAIN
+  sign-in, so you paste it on the tab and the model reads it with your alphas. See `docs/aqp.md`.
+- Code mode and the AQP lab have their own LLM call counts; they do not use up the research lane's.
+- The sandbox of code mode was reviewed by a second, independent pass before this release. It found no way out of
+  the sandbox; what it did find (a join that read hidden columns, a value that could end the agent's process,
+  programs that ran or grew past their budgets) is closed and covered by tests. `docs/codemode.md` says what the
+  sandbox holds and what it does not.
+
 ## 0.4.0
 
 - **Region ALL is understood as what it is: a Region Agnostic simulation.** One simulation runs the expression in

@@ -30,7 +30,8 @@ from vault.agent.robustlab import GROUPS as ROBUST_GROUPS, request_check as robu
 from vault.agent.osmosis import OPEN as OSMOSIS_OPEN, lock_times, request_run as osmosis_request
 import re
 
-from vault.agent import free_tier
+from vault.agent import aqp, directions, free_tier
+from vault.agent.codemode import OPEN as CODE_OPEN, request_session as code_request
 from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, find_cli, key_hint,
                              url_slots, claude_cli_allowed, default_providers,
                              write_env_key)
@@ -106,6 +107,7 @@ class Api:
         self.spc_draft: dict[str, Any] = {"state": "idle"}
         self._spc_running: set[int] = set()      # prompts a thread of THIS process is testing
         self._spc_swept = False
+        self._aqp_running = False
         self.code = code_stamp(settings.root)        # the code this dashboard started with
         self._restarting = False
         self._gemini_model: str | None = None
@@ -617,9 +619,18 @@ class Api:
                 "SELECT day, COALESCE(provider, 'claude') AS provider, COUNT(*) AS calls, SUM(ok) AS ok, SUM(input_tokens) AS tokens_in, "
                 "SUM(output_tokens) AS tokens_out FROM llm_calls GROUP BY 1, 2 ORDER BY day DESC, calls DESC LIMIT 20")]
             last_error = conn.execute("SELECT ts, error FROM llm_calls WHERE ok = 0 ORDER BY call_id DESC LIMIT 1").fetchone()
+            try:
+                asked = directions.view(conn)
+                names = {d["direction_id"]: d["text"] for d in asked}
+                for session, row in zip(sessions, conn.execute(
+                        f"SELECT direction_id FROM research_sessions WHERE session_id IN ({', '.join('?' for _ in sessions) or 'NULL'}) "
+                        "ORDER BY session_id DESC", [x["session_id"] for x in sessions]).fetchall()):
+                    session["direction"] = names.get(row[0])
+            except sqlite3.OperationalError:
+                asked = None
             return {"sessions": sessions, "lessons": lessons, "datasets": cards, "calls": calls,
                     "last_error": dict(last_error) if last_error else None, "providers": self.providers(conn),
-                    "focus": self.focus_view(conn)}
+                    "focus": self.focus_view(conn), "directions": asked}
         finally:
             conn.close()
 
@@ -1312,6 +1323,205 @@ class Api:
         finally:
             conn.close()
 
+    # -- my research directions, code mode (docs/codemode.md) ------------------------------------------
+
+    def direction_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn = self.conn()
+        try:
+            if body.get("text") is not None:
+                new = directions.add(conn, str(body["text"]), now)
+                if new is None:
+                    return {"ok": False, "message": "Write the direction in a sentence (at least a few words)."}
+                if body.get("code"):
+                    code_request(conn, str(body["text"]), now, direction_id=new, target=body.get("target"))
+                    return {"ok": True, "message": "Direction saved, and a code-mode session on it is asked for."}
+                return {"ok": True, "message": "Direction saved. The next research plans and code-mode sessions follow it "
+                                               "(an LLM provider is needed: the offline playbook cannot read a direction)."}
+            did, status = int(body.get("direction_id") or 0), str(body.get("status") or "")
+            if not directions.set_status(conn, did, status, now):
+                return {"ok": False, "message": "That direction is not there."}
+            return {"ok": True, "message": {"active": "Direction is active again.", "paused": "Direction paused.",
+                                            "done": "Direction closed.", "delete": "Direction removed."}[status]}
+        except sqlite3.OperationalError:
+            return {"ok": False, "message": "Restart the dashboard and the agent once: directions are new."}
+        finally:
+            conn.close()
+
+    def code_view(self) -> dict[str, Any]:
+        conn = self.conn()
+        try:
+            cfg = load_agent_config(conn, self.settings.root)
+            beat = self.heartbeat(conn)
+            want = ("enabled", "max_steps", "max_sims", "sims_per_step", "max_llm_calls_per_day", "auto_sessions_per_day")
+            settings = {key: get_path(cfg, f"codemode.{key}") for key in want}
+            try:
+                sessions = [dict(r) for r in conn.execute("SELECT * FROM code_sessions ORDER BY session_id DESC LIMIT 12")]
+            except sqlite3.OperationalError:
+                return {"ready": False, "settings": settings, "sessions": [], "tools": [],
+                        "message": "Restart the dashboard and the agent once: code mode is new."}
+            for s in sessions:
+                s["findings"] = json.loads(s.pop("findings_json") or "[]")
+                s["trace"] = [dict(r) for r in conn.execute(
+                    "SELECT n, thought, code, output, error, sims_json, ops, ms, planner FROM code_steps WHERE session_id = ? "
+                    "ORDER BY n", (s["session_id"],))]
+                for step in s["trace"]:
+                    step["asked"] = [{"expr": a.get("expr"), "queued": bool(a.get("cand_id")), "refused": a.get("refused")}
+                                     for a in json.loads(step.pop("sims_json") or "[]")]
+                s["results"] = [dict(r) for r in conn.execute(
+                    "SELECT expression, status, sharpe, fitness, turnover, verdict, fails FROM agent_candidates "
+                    "WHERE code_session = ? ORDER BY cand_id", (s["session_id"],))]
+            tools = [dict(r) for r in conn.execute("SELECT name, doc, source, enabled, uses, session_id, updated_at FROM code_tools "
+                                                   "ORDER BY enabled DESC, uses DESC, name")]
+            targets = [f"{r[0]}|{r[1]}|{r[2]}" for r in conn.execute(
+                "SELECT region, delay, universe FROM agent_candidates WHERE region != 'ALL' GROUP BY 1, 2, 3 ORDER BY MAX(cand_id) DESC LIMIT 8")]
+            return {"ready": True, "settings": settings, "sessions": sessions, "tools": tools, "targets": targets,
+                    "directions": [d for d in directions.view(conn) if d["status"] == "active"],
+                    "open": sum(1 for s in sessions if s["status"] in CODE_OPEN),
+                    "agent": {"alive": beat["alive"], "status": beat.get("status"), "lab": beat.get("code")}}
+        finally:
+            conn.close()
+
+    def code_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn = self.conn()
+        try:
+            alive = self.heartbeat(conn)["alive"]
+            action = str(body.get("action") or "")
+            if action == "start":
+                cfg = load_agent_config(conn, self.settings.root)
+                if not get_path(cfg, "codemode.enabled", True):
+                    return {"ok": False, "message": "Code mode is switched off (Settings: Code mode)."}
+                open_ = conn.execute(f"SELECT COUNT(*) FROM code_sessions WHERE status IN ({', '.join('?' for _ in CODE_OPEN)})",
+                                     CODE_OPEN).fetchone()[0]
+                if open_ >= 3:
+                    return {"ok": False, "message": "Three sessions are open already: let one finish, or cancel one."}
+                did = int(body["direction_id"]) if str(body.get("direction_id") or "").isdigit() else None
+                goal = str(body.get("goal") or "").strip() or (directions.text_of(conn, did) or "")
+                clip = lambda key, lo, hi: max(lo, min(int(body[key]), hi)) if str(body.get(key) or "").isdigit() else None  # noqa: E731
+                new = code_request(conn, goal, now, direction_id=did, target=body.get("target"),
+                                   max_steps=clip("max_steps", 2, 40), max_sims=clip("max_sims", 0, 400))
+                if new is None:
+                    return {"ok": False, "message": "Write the goal of the session in a sentence, or choose a direction."}
+                return {"ok": True, "message": f"Session {new} is asked for." + ("" if alive else " Start the agent to run it.")}
+            if action == "cancel":
+                done = conn.execute(f"UPDATE code_sessions SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND status IN "
+                                    f"({', '.join('?' for _ in CODE_OPEN)})", (now, int(body.get("session_id") or 0), *CODE_OPEN)).rowcount
+                return {"ok": bool(done), "message": "Session cancelled. Its queued simulations still run." if done else "That session is not open."}
+            if action == "tool":
+                name = str(body.get("name") or "")
+                if body.get("delete"):
+                    done = conn.execute("DELETE FROM code_tools WHERE name = ?", (name,)).rowcount
+                    return {"ok": bool(done), "message": f"Tool {name} deleted." if done else "No such tool."}
+                done = conn.execute("UPDATE code_tools SET enabled = ?, updated_at = ? WHERE name = ?",
+                                    (int(bool(body.get("enabled"))), now, name)).rowcount
+                return {"ok": bool(done), "message": f"Tool {name} {'is used again' if body.get('enabled') else 'switched off'} "
+                                                     "(from the next session on)." if done else "No such tool."}
+            return {"ok": False, "message": "Unknown action."}
+        except sqlite3.OperationalError:
+            return {"ok": False, "message": "Restart the dashboard and the agent once: code mode is new."}
+        finally:
+            conn.close()
+
+    # -- AQP lab (docs/aqp.md): reads the vault, suggests, writes nothing to the platform ---------------
+
+    def _today(self, cfg: dict[str, Any]) -> str:
+        offset = float(get_path(cfg, "quota.day_utc_offset_hours", -5))
+        return (datetime.now(timezone.utc) + timedelta(hours=offset)).date().isoformat()
+
+    def aqp_view(self) -> dict[str, Any]:
+        conn = self.conn()
+        try:
+            cfg = load_agent_config(conn, self.settings.root)
+            today = self._today(cfg)
+            try:
+                run = conn.execute("SELECT * FROM aqp_runs ORDER BY run_id DESC LIMIT 1").fetchone()
+            except sqlite3.OperationalError:
+                return {"ready": False, "message": "Restart the dashboard once: the AQP tab is new."}
+            cyc = aqp.cycle(conn, today)
+            r = aqp.rules(conn, get_path(cfg, "aqp", {}) or {})
+            tagged = aqp.store_get(conn, f"aqp.tagged.{(cyc or {}).get('id') or 'none'}", []) or []
+            chain = self._spc_chain(conn)
+            last = None
+            if run is not None:
+                last = {**{k: run[k] for k in ("run_id", "cycle", "status", "created_at", "finished_at", "pool", "planner", "note")},
+                        **(json.loads(run["picks_json"]) if run["picks_json"] else {"picks": [], "others": []})}
+            return {"ready": True, "cycle": cyc, "days_left": aqp.days_left(cyc, today), "rules": r, "tagged": tagged,
+                    "faq": str(aqp.store_get(conn, "aqp.faq", "") or ""), "run": last,
+                    "running": self._aqp_running or bool(run is not None and run["status"] == "running" and self._aqp_running),
+                    "readers": [p.name for p in chain.providers if getattr(p, "share_track_record", False) and p.available()],
+                    "synced": self.cached("aqp alphas", 60, lambda: conn.execute("SELECT MAX(last_synced_at) FROM alphas").fetchone()[0])}
+        finally:
+            conn.close()
+
+    def aqp_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        conn = self.conn()
+        try:
+            action = str(body.get("action") or "")
+            cfg = load_agent_config(conn, self.settings.root)
+            if action == "faq":
+                aqp.store_set(conn, "aqp.faq", str(body.get("text") or "")[:20000], now)
+                return {"ok": True, "message": "FAQ saved. The model reads it with your alphas at the next suggestion."}
+            if action == "settings":
+                statuses = [x for x in (body.get("statuses") or []) if x in ("ACTIVE", "UNSUBMITTED")]
+                if not statuses:
+                    return {"ok": False, "message": "Tick at least one kind of alpha for the pool."}
+                tags = str(body.get("max_tags") or "")
+                aqp.store_set(conn, "aqp.settings", {
+                    "statuses": statuses, "only_this_cycle": bool(body.get("only_this_cycle")),
+                    "delay": int(body["delay"]) if str(body.get("delay")) in ("0", "1") else None,
+                    "region": re.sub(r"[^A-Z]", "", str(body.get("region") or "USA").upper())[:5] or "USA",
+                    "max_tags": max(1, min(int(tags), 20)) if tags.isdigit() else 3}, now)
+                return {"ok": True, "message": "Pool saved."}
+            if action == "tagged":
+                cyc = aqp.cycle(conn, self._today(cfg))
+                key = f"aqp.tagged.{(cyc or {}).get('id') or 'none'}"
+                have = [a for a in (aqp.store_get(conn, key, []) or []) if a != body.get("alpha_id")]
+                if body.get("on"):
+                    have.append(str(body.get("alpha_id"))[:40])
+                aqp.store_set(conn, key, have, now)
+                return {"ok": True, "message": "Noted here. Tagging itself is done on the platform."}
+            if action == "suggest":
+                if self._aqp_running:
+                    return {"ok": False, "message": "A suggestion is being made."}
+                self._aqp_running = True
+                run_id = conn.execute("INSERT INTO aqp_runs(status, created_at) VALUES ('running', ?)", (now,)).lastrowid
+                threading.Thread(target=self._aqp_work, args=(run_id,), daemon=True).start()
+                return {"ok": True, "message": "Reading your alphas. With a model this takes a minute or two."}
+            return {"ok": False, "message": "Unknown action."}
+        except sqlite3.OperationalError:
+            return {"ok": False, "message": "Restart the dashboard once: the AQP tab is new."}
+        finally:
+            conn.close()
+
+    def _aqp_work(self, run_id: int) -> None:
+        own = self.conn()
+        stamp = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")      # noqa: E731
+        try:
+            cfg = load_agent_config(own, self.settings.root)
+            today = self._today(cfg)
+
+            def log(what: str, reply: Any, error: str | None) -> None:
+                own.execute("INSERT INTO llm_calls(ts, day, purpose, model, ok, duration_ms, input_tokens, output_tokens, error, provider) "
+                            "VALUES (?, ?, 'aqp', ?, ?, ?, ?, ?, ?, ?)",
+                            (stamp(), today, reply.model if reply else "", int(reply is not None), reply.duration_ms if reply else None,
+                             reply.input_tokens if reply else None, reply.output_tokens if reply else None,
+                             (error or "")[:300] or None, reply.provider if reply else None))
+
+            out = aqp.suggest(own, get_path(cfg, "aqp", {}) or {}, self._spc_chain(own), today, stamp, log)
+            own.execute("UPDATE aqp_runs SET status = 'done', finished_at = ?, cycle = ?, pool = ?, picks_json = ?, planner = ?, note = ? "
+                        "WHERE run_id = ?", (stamp(), (out.get("cycle") or {}).get("id"), out["pool"],
+                                             json.dumps({"picks": out["picks"], "others": out["others"]}), out["planner"],
+                                             out.get("note"), run_id))
+        except Exception as exc:      # the run ends with its reason; the tab shows it
+            logger.exception("AQP suggestion failed")
+            own.execute("UPDATE aqp_runs SET status = 'failed', finished_at = ?, note = ? WHERE run_id = ?",
+                        (stamp(), f"{type(exc).__name__}: {str(exc)[:300]}", run_id))
+        finally:
+            self._aqp_running = False
+            own.close()
+
     # -- Osmosis lab (docs/osmosis.md) ------------------------------------------------------------
 
     def _osmosis_counts(self, conn: sqlite3.Connection) -> dict[str, int] | None:
@@ -1881,6 +2091,10 @@ def make_handler(api: Api, allowed_hosts: set[str]):
                     return self._json(api.robust_view())
                 if url.path == "/api/osmosis":
                     return self._json(api.osmosis_view())
+                if url.path == "/api/code":
+                    return self._json(api.code_view())
+                if url.path == "/api/aqp":
+                    return self._json(api.aqp_view())
                 if url.path == "/api/login":
                     return self._json({**api.session(), **api.login.state()})
                 return self._json({"error": "not found"}, 404)
@@ -1933,6 +2147,12 @@ def make_handler(api: Api, allowed_hosts: set[str]):
                     return self._json(api.robust_action(dict(body)))
                 if path == "/api/osmosis":
                     return self._json(api.osmosis_action(dict(body)))
+                if path == "/api/code":
+                    return self._json(api.code_action(dict(body)))
+                if path == "/api/direction":
+                    return self._json(api.direction_action(dict(body)))
+                if path == "/api/aqp":
+                    return self._json(api.aqp_action(dict(body)))
                 if path == "/api/corr":
                     return self._json(api.request_corr(str(body.get("alpha_id") or "")))
                 if path == "/api/focus":
