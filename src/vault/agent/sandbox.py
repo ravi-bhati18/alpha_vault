@@ -97,6 +97,7 @@ class Func:
 
     def __init__(self, box: "Sandbox", node: ast.FunctionDef | ast.Lambda, scope: "Scope", source: str, defaults: list[Any]):
         self.box, self.node, self.scope, self.source, self.defaults = box, node, scope, source, defaults
+        self.origin = box.source            # the whole text this function was read from (a program, or a kept tool)
         self.name = getattr(node, "name", "lambda")
         self.doc = ast.get_docstring(node) if isinstance(node, ast.FunctionDef) else None
 
@@ -889,7 +890,13 @@ class Sandbox:
         for arg in a.args:
             self.free(node, arg.arg)
         defaults = [self.eval(d, scope) for d in a.defaults]
-        return Func(self, node, scope, ast.get_source_segment(self.source, node) or "", defaults)
+        source = ""
+        if isinstance(node, ast.FunctionDef):       # only a `def` can be kept, so only a `def` needs its text
+            try:
+                source = ast.get_source_segment(self.source, node) or ""
+            except (IndexError, ValueError):
+                source = ""
+        return Func(self, node, scope, source, defaults)
 
     def call_func(self, fn: Func, args: list[Any], kwargs: dict[str, Any]) -> Any:
         self.tick()
@@ -912,6 +919,7 @@ class Sandbox:
             self.depth = 0
             raise self.over(f"functions call each other too deeply (more than {CALLS} levels)")
         scope = Scope(fn.scope, local)
+        outer, self.source = self.source, fn.origin     # a `def` inside this function is text of this function's source
         try:
             if isinstance(fn.node, ast.Lambda):
                 return self.eval(fn.node.body, scope)
@@ -922,6 +930,7 @@ class Sandbox:
         except (_Break, _Continue):
             raise SandboxError("break or continue outside a loop") from None
         finally:
+            self.source = outer
             self.depth = max(0, self.depth - 1)
 
     # -- expressions -------------------------------------------------------------------------------

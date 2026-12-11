@@ -280,3 +280,17 @@ def test_small_things_of_the_language():
     assert r.error is None, r.error
     assert r.output.splitlines() == ["ended", "'it'   it [1, 'it']", "[3, 2, 1] ['b', 'a'] 7 9",
                                      "{'a': [1]} True 4.5 [('a', 1), ('b', 2)]"]
+
+
+def test_a_kept_tool_brings_its_own_source():
+    """On Python 3.11 a lambda inside a kept tool ended the program: its text was looked up in the wrong source."""
+    kept = ("def maker(k):\n    # the lines below are further down than a short program is long\n    def inner(x):\n"
+            "        return x * k\n\n\n\n    pick = lambda x: x + k\n    return [inner, sorted([3, 1], key=lambda v: -v), pick]")
+    box = Sandbox({})
+    assert box.define(kept) is None
+    r = box.run("made = maker(3)\ninner = made[0]\n[inner(2) + made[2](1), made[1]]")
+    assert r.error is None and r.value == [10, [3, 1]]
+    assert box.functions()["inner"].source == "def inner(x):\n        return x * k"     # the text of the tool, not of the program
+    assert box.functions()["maker"].source == kept
+    r = box.run("def later(x):\n    return inner(x) + 1\nlater(1)")                    # and a program's own def is still its own
+    assert r.value == 4 and box.functions()["later"].source == "def later(x):\n    return inner(x) + 1"
