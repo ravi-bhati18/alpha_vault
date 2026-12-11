@@ -244,6 +244,28 @@ PLAN_SCHEMA = {
     "additionalProperties": False,
 }
 
+SYSTEM_REPAIR = """You are a quantitative researcher on WorldQuant BRAIN. Some expressions you wrote for your
+hypotheses were refused before simulation, each for the reason given. Write replacements.
+- Fix what the reason says. "needs N inputs" or "takes inputs by position": use the operator the way its
+  listed inputs say, or use another operator. "operators not available": use only listed operators.
+- "already simulated": that exact expression has been run before. A new window on the same construction is
+  the same idea: change the construction (another operator family, another field of the dataset, a ratio or
+  a difference with a second field, another peer group), keeping the hypothesis.
+- Use only the listed fields and operators. A VECTOR field goes directly inside a vec_ operator.
+- Every expression must use at least one field of this dataset.
+Reply with JSON only."""
+
+REPAIR_SCHEMA = {
+    "type": "object",
+    "properties": {"expressions": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"hypothesis": {"type": "integer", "description": "the hypothesis number given in the prompt"},
+                       **_EXPR["properties"]},
+        "required": ["hypothesis", *_EXPR["required"]], "additionalProperties": False}}},
+    "required": ["expressions"],
+    "additionalProperties": False,
+}
+
 SYSTEM_REVIEW = """You are reviewing the results of alpha experiments on WorldQuant BRAIN.
 For each hypothesis you get its mechanism, expected sign and the simulation results of its
 expressions (sharpe, fitness, turnover, score = min(sharpe/limit, fitness/limit), failed checks).
@@ -418,6 +440,9 @@ class Researcher:
                 # Nothing was stored for this task: it is asked again once a provider is back, or
                 # handled offline below if the outage is a long one (a spent quota, no key).
                 self._problem(str(exc), float(getattr(exc, "retry_in", 120.0)))
+                if task["kind"] == "repair":      # the plan stands as it was applied: close what stayed empty
+                    with Transaction(self.conn):
+                        self._finish_plan(task["ctx"])
             else:
                 self._last_problem = None
                 task["ctx"]["planner"] = f"{reply.provider}:{reply.model}"
@@ -502,13 +527,13 @@ class Researcher:
                                            f["alphas"], f["mine"], kept)
 
     def _start(self, kind: str, system: str, prompt: str, schema: dict[str, Any], ctx: dict[str, Any],
-               private: str = "") -> None:
+               private: str = "", purpose: str | None = None) -> None:
         if not getattr(self, "_llm_ok", True):
             self._offline(kind, ctx)
             return
         self.state = f"asking the LLM ({kind})"
         errors: list[tuple[str, str]] = []
-        future = self.pool.submit(self.llm.ask_json, system, prompt, schema, kind, private=private,
+        future = self.pool.submit(self.llm.ask_json, system, prompt, schema, purpose or kind, private=private,
                                   skip=self._over_cap(), on_error=lambda name, message: errors.append((name, message)))
         self.task = {"kind": kind, "future": future, "ctx": ctx, "errors": errors}
 
@@ -882,6 +907,19 @@ class Researcher:
             lines += ["", "LESSONS FROM EARLIER RESEARCH"] + lessons
         if previous:
             lines += ["", "ALREADY TESTED ON THIS DATASET (do not repeat)"] + [f"- {t} -> {s}: {(n or '')[:140]}" for t, s, n in previous]
+        shown_sims = int(self.c("simulated_shown", 0))
+        if shown_sims > 0:
+            # `research.simulated_shown`: titles alone did not stop a model from writing the same expressions again
+            # (public edition, 9-11 Dec 2026: sessions with 20 of 20 expressions refused as "already simulated").
+            done = self.conn.execute(
+                "SELECT expression, sharpe, status FROM agent_candidates WHERE dataset_id = ? AND region = ? AND delay = ? "
+                "AND status IN ('done', 'queued', 'running', 'failed') ORDER BY cand_id DESC LIMIT ?",
+                (pick["dataset_id"], co.region, co.delay, shown_sims)).fetchall()
+            if done:
+                lines += ["", "EXPRESSIONS ALREADY SIMULATED ON THIS DATASET (an identical one is refused, and the same "
+                              "construction with another window is the same idea: write a different construction, use "
+                              "other fields, or relate two fields)"]
+                lines += [f"- {str(e)[:150]} -> " + (f"sharpe {sh:+.2f}" if sh is not None else st) for e, sh, st in done]
         leads = self.e.explorer.leads(co.region, co.delay, pick["dataset_id"])
         if leads:
             lines += ["", "FIRST LOOKS BY THE AGENT'S EXPLORER ON THIS DATASET (one cheap simulation each, no hypothesis behind "
@@ -963,8 +1001,20 @@ class Researcher:
             uses_dataset = uses_dataset or field_dataset == dataset_id
         return None if uses_dataset else "does not use a field of this dataset"
 
+    ALIASES = {"negate": "reverse", "neg": "reverse", "ts_stddev": "ts_std_dev", "ts_average": "ts_mean",
+               "ts_avg": "ts_mean", "absolute": "abs"}
+
+    def _alias(self, expr: str) -> str:
+        """negate(x) is reverse(x) on BRAIN. A known other spelling is rewritten when the name asked for does not
+        exist and the one meant does; nothing else is touched."""
+        known = self.e.known_ops
+        for wrong, right in self.ALIASES.items():
+            if wrong != right and wrong not in known and right in known and f"{wrong}(" in expr:
+                expr = re.sub(rf"\b{wrong}\(", f"{right}(", expr)
+        return expr
+
     def _queue(self, item: dict[str, Any], target: "Target", dataset_id: str, hyp_id: int, round_: int) -> str | None:
-        expr = tidy_expression(item.get("expr"))
+        expr = self._alias(tidy_expression(item.get("expr")))
         error = self.expression_error(expr, target, dataset_id)
         if error:
             return error
@@ -981,7 +1031,7 @@ class Researcher:
         ok = self.e.enqueue(expr, settings, stage="hypothesis", idea_id=None, target=target, dataset_id=dataset_id,
                             round_=round_, priority=80 + self.e.rng.random(), hyp_id=hyp_id,
                             why=item.get("why"), theme=theme)
-        return None if ok else "already simulated"
+        return None if ok else (self.e.last_refusal or "already simulated")
 
     def _apply_plan(self, data: dict[str, Any], ctx: dict[str, Any]) -> None:
         pick, target = ctx["pick"], ctx["pick"]["target"]
@@ -996,7 +1046,7 @@ class Researcher:
             "VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)",
             (co.region, co.delay, co.universe, dataset_id, pick["why"], view.get("mechanism"), now, now,
              ctx.get("planner"))).lastrowid
-        queued, rejected = 0, []
+        queued, rejected, hyps, refused = 0, [], [], []
         for hyp in (data.get("hypotheses") or []) if worth else []:
             hyp_id = self.conn.execute(
                 "INSERT INTO hypotheses(session_id, title, mechanism, fields_json, expected_sign, expected_turnover, "
@@ -1015,20 +1065,83 @@ class Researcher:
                 error = self._queue(item, target, dataset_id, hyp_id, 1)
                 if error:
                     rejected.append(f"{str(item.get('expr'))[:80]}: {error}")
+                    refused.append((len(hyps) + 1, str(item.get("expr"))[:200], error))
                 else:
                     accepted += 1
             queued += accepted
-            if not accepted:
-                self.conn.execute("UPDATE hypotheses SET status = 'refuted', note = 'no valid expression', reviewed_at = ? "
-                                  "WHERE hyp_id = ?", (now, hyp_id))
-        if not queued:
-            self.conn.execute("UPDATE research_sessions SET status = 'done', summary = ?, updated_at = ? WHERE session_id = ?",
-                              ("nothing testable" if worth else "researcher judged the dataset not worth testing", now, session_id))
+            hyps.append({"hyp_id": hyp_id, "title": str(hyp.get("title"))[:200], "mechanism": str(hyp.get("mechanism") or "")[:300]})
+        ctx.update(session_id=session_id, hyps=hyps, worth=worth)
+        asked = sum(min(len(h.get("expressions") or []), int(self.c("expressions_per_hypothesis", 5)))
+                    for h in (data.get("hypotheses") or [])) if worth else 0
+        # `research.repair_rounds`: when half or more of a plan was refused, the model is told why and writes
+        # replacements, once. Without it the refused expressions were only counted (and a session could end empty).
+        if (refused and int(self.c("repair_rounds", 0)) > 0 and ctx.get("planner") != "playbook"
+                and queued * 2 <= asked and getattr(self, "_llm_ok", True)):
+            ctx["repaired"] = True
+            self._start("repair", SYSTEM_REPAIR, self._repair_prompt(ctx, refused), REPAIR_SCHEMA, ctx, purpose="plan")
+        else:
+            self._finish_plan(ctx)
         self.e.event("info", f"research session {session_id} [{ctx.get('planner') or 'llm'}]: {dataset_id} ({co.region}) - "
                              f"{len(data.get('hypotheses') or []) if worth else 0} hypotheses, {queued} simulations queued"
                              + (f", {len(rejected)} expressions rejected before simulation" if rejected else ""))
         for reason in rejected[:5]:
             logger.info("rejected expression: %s", reason)
+
+    def _finish_plan(self, ctx: dict[str, Any]) -> None:
+        """A hypothesis with nothing to simulate is refuted as "no valid expression"; a session with nothing is done."""
+        now, session_id = self.e.now_iso(), ctx.get("session_id")
+        if session_id is None:
+            return
+        total = 0
+        for hyp in ctx.get("hyps") or []:
+            n = self.conn.execute("SELECT COUNT(*) FROM agent_candidates WHERE hyp_id = ?", (hyp["hyp_id"],)).fetchone()[0]
+            total += n
+            if not n:
+                self.conn.execute("UPDATE hypotheses SET status = 'refuted', note = 'no valid expression', reviewed_at = ? "
+                                  "WHERE hyp_id = ? AND status = 'open'", (now, hyp["hyp_id"]))
+        if not total:
+            self.conn.execute(
+                "UPDATE research_sessions SET status = 'done', summary = ?, updated_at = ? WHERE session_id = ? AND status = 'running'",
+                ("nothing testable" if ctx.get("worth", True) else "researcher judged the dataset not worth testing", now, session_id))
+
+    def _repair_prompt(self, ctx: dict[str, Any], refused: list[tuple[int, str, str]]) -> str:
+        pick, target = ctx["pick"], ctx["pick"]["target"]
+        co = target.combo
+        per = int(self.c("expressions_per_hypothesis", 5))
+        lines = [f"TARGET: region {co.region}, universe {co.universe}, delay {co.delay}. DATASET: {pick['dataset_id']}.", "",
+                 "FIELDS OF THIS DATASET (id | type)"]
+        lines += [f"- {f['field_id']} | {f.get('type') or 'MATRIX'}" for f in (ctx.get("fields") or [])[:80]]
+        lines += ["", "GROUP FIELDS: " + ", ".join(sorted(target.groups)),
+                  "", "OPERATORS AVAILABLE: " + ", ".join(sorted(self.e.known_ops)),
+                  "", "YOUR HYPOTHESES"]
+        lines += [f"{i}. {h['title']}: {h['mechanism'][:200]}" for i, h in enumerate(ctx.get("hyps") or [], 1)]
+        lines += ["", "REFUSED EXPRESSIONS (hypothesis number | expression | why)"]
+        lines += [f"- {n} | {expr} | {why}" for n, expr, why in refused[:30]]
+        lines += ["", f"TASK: for each hypothesis that lost expressions, write up to {per} replacements that avoid the "
+                      "problem named. Give the hypothesis number with each."]
+        return "\n".join(lines)
+
+    def _apply_repair(self, data: dict[str, Any], ctx: dict[str, Any]) -> None:
+        pick, target = ctx["pick"], ctx["pick"]["target"]
+        hyps, per = ctx.get("hyps") or [], int(self.c("expressions_per_hypothesis", 5))
+        taken: dict[int, int] = {}
+        added, again = 0, 0
+        for item in data.get("expressions") or []:
+            try:
+                number = int(item.get("hypothesis"))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= number <= len(hyps) or taken.get(number, 0) >= per:
+                continue
+            taken[number] = taken.get(number, 0) + 1
+            if self._queue(item, target, pick["dataset_id"], hyps[number - 1]["hyp_id"], 1) is None:
+                added += 1
+            else:
+                again += 1
+        self._finish_plan(ctx)
+        self.e.event("info", f"research session {ctx.get('session_id')}: the model was told why its expressions were "
+                             f"refused and wrote replacements - {added} more simulations queued"
+                             + (f", {again} refused again" if again else ""))
 
     # -- review ------------------------------------------------------------------------------
 

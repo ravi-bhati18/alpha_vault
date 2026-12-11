@@ -47,13 +47,18 @@ research:
   triage_model: haiku
   timeout_seconds: 600
   cli_path: ""                    # empty = find the Claude CLI automatically
-  claude_cli: false               # false = the Claude Code CLI is not asked and not offered on the Settings tab
+  claude_cli: true                # false = the Claude Code CLI is not asked and not offered on the Settings tab
   # Working on free keys. A free key is limited per minute, per day and in tokens per minute:
   free_pacing: true               # true = a provider that says "rate limit" rests a minute, not 15 (its own "try again in
                                   # 7 s" is always followed), and calls that come close together go to different providers
   compact_prompts: true           # true = the plan prompt is cut to what a model needs (shorter field and operator lines,
                                   # fewer old lessons): about half the tokens, and small models read it better
   temperature: 0.7                # how freely the providers answer in JSON (0 = always the likeliest idea)
+  # Against a model that writes the same expressions again (0 = off for both):
+  simulated_shown: 40             # this many expressions already simulated on the dataset are listed in the plan prompt,
+                                  # newest first, with their Sharpe ("write a different construction"); 0 = titles only
+  repair_rounds: 1                # 1 = when half or more of a plan is refused (unknown operator, wrong inputs, already
+                                  # simulated ...) the model is told why and writes replacements, once; 0 = they are dropped
 
 quota:
   simulations_per_day: 5000       # my own cap for the agent (lower it to keep simulations for work by hand)
@@ -420,6 +425,12 @@ robustness:
     verdicts: [ready, unverified, checking]   # which finalists
     min_sharpe: 0                 # 0 = every finalist; e.g. 1.6 = only those with at least this Sharpe
     per_day: 10                   # at most this many automatic checks a day (each costs up to max_sims simulations)
+    # A day without finalists: up to fill_per_day automatic checks then go to the best alphas that came close:
+    # the agent's near-finalists first, then my own unsubmitted alphas in the vault without a failed check.
+    fill_per_day: 3               # 0 = finalists only
+    fill_verdicts: [passing, candidate, promising]
+    fill_min_sharpe: 1.0          # in-sample Sharpe an alpha needs to be picked this way
+    fill_own: true                # false = never my own alphas, only what the agent simulated
     every_seconds: 60
   tests:
     rank: true                    # [RT] rank(alpha)

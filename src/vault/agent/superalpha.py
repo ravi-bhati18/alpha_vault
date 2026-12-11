@@ -236,9 +236,43 @@ RESERVED_NAMES = set(GENERATE_STATS) | {"alpha", "close", "open", "high", "low",
                                         "industry", "subindustry", "market", "country", "nan"}
 
 
+STAT_NAMES = ("drawdown", "hold_pnl", "hold_shares", "hold_value", "long_count", "long_value", "pnl", "returns",
+              "short_count", "short_value", "trade_pnl", "trade_shares", "trade_value", "turnover")
+_STAT_USE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(" + "|".join(STAT_NAMES) + r")\b")
+_SCI_NUMBER = re.compile(r"(?<![\w.])(\d+(?:\.\d*)?|\.\d+)[eE]([+-]?\d+)(?![\w.])")
+
+
+def _plain_number(match: re.Match) -> str:
+    """1e-6 written the way the combo language reads it: 0.000001."""
+    try:
+        value = float(match.group(0))
+    except ValueError:
+        return match.group(0)
+    text = f"{value:.12f}".rstrip("0").rstrip(".") if abs(value) < 1e9 else f"{value:.0f}"
+    return text or "0"
+
+
+def repair_combo(expression: str) -> str:
+    """Harmless slips of a model, put right before the local check instead of being paid for with a simulation.
+    Each one was an error BRAIN returned for a model's combo in the public edition (2026-12-09 .. 11):
+
+    - `1e-6`: "Unexpected character 'e'": the combo language has no scientific notation;
+    - `combo_a(alpha=alpha, ...)`: "Got invalid type for attribute alpha": the first argument is plain `alpha`;
+    - `r = stats.returns` with no `stats = generate_stats(alpha)` before it: "unknown variable stats".
+    """
+    text = expression.replace("\r\n", "\n").strip()
+    text = _SCI_NUMBER.sub(_plain_number, text)
+    text = re.sub(r"combo_a\(\s*alpha\s*=\s*alpha\b", "combo_a(alpha", text)
+    assigned = set(re.findall(r"(?:^|;)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", re.sub(r"\s+", " ", text)))
+    if "stats" not in assigned and re.search(r"\bstats\b", text):
+        text = "stats = generate_stats(alpha);\n" + text
+    return text
+
+
 def combo_problem(expression: str) -> str | None:
     """A local check before a combo is simulated. Every rule here comes from an error BRAIN returned for a
-    combo this lab tried (2026-11-18 .. 27), so the same mistake is not paid for with a simulation again."""
+    combo this lab tried (2026-11-18 .. 27 and 2026-12-09 .. 11), so the same mistake is not paid for with a
+    simulation again."""
     text = expression.strip()
     if not text or len(text) > 2000:
         return "empty or too long"
@@ -255,6 +289,18 @@ def combo_problem(expression: str) -> str | None:
         return "self_corr needs a per-alpha statistic, e.g. self_corr(stats.returns, 250), not the alphas themselves"
     if "signed_power(" in flat:
         return "signed_power works on instrument data, not on per-alpha statistics"
+    if _SCI_NUMBER.search(flat):
+        return "no scientific notation: write 0.000001, not 1e-6"
+    if re.search(r"combo_a\(\s*alpha\s*=", flat):
+        return "combo_a's first argument is plain alpha: combo_a(alpha, nlength = 250, mode = 'algo1')"
+    holders = set(re.findall(r"(?:^|;)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*generate_stats\(\s*alpha\s*\)", flat))
+    loose = sorted({name for name, _stat in _STAT_USE.findall(flat)} - holders)
+    if loose:
+        return (f"{', '.join(loose)} is not the result of generate_stats: write stats = generate_stats(alpha); "
+                "first and read stats.returns, stats.turnover, ... from it")
+    if re.search(r"\breduce_[a-z]+\(", flat) and "self_corr(" not in flat:
+        return ("reduce_* gives one number per day, which cannot be mixed with per-alpha weights (BRAIN: incorrect "
+                "dimension \"dates\"); reduce only what self_corr(...) returns, and do not normalise the weights")
     return None
 
 
@@ -435,10 +481,14 @@ HOW COMBO WORKS
   / reduce_ir / reduce_stddev reduce them per alpha. ts_ operators (ts_ir, ts_mean, ts_std_dev, ts_rank,
   ts_zscore, ts_sum, ts_max, ...) apply over days. A constant like 1 is the equal-weight benchmark.
 - Multi-line combos use `name = ...;` statements and end with the weight expression.
-- Combo rules learned from BRAIN errors: combo_a takes NAMED arguments only (never combo_a(alpha, 250, 'algo1'));
-  never name a variable returns, turnover, pnl, drawdown, alpha or any other statistic / data field name
-  (write r = stats.returns); self_corr and reduce_* take a statistic such as stats.returns, never `alpha`
-  itself; signed_power does not work on per-alpha statistics.
+- Combo rules learned from BRAIN errors: combo_a takes NAMED arguments only (never combo_a(alpha, 250, 'algo1'))
+  and its first argument is plain `alpha` (never alpha=alpha); never name a variable returns, turnover, pnl,
+  drawdown, alpha or any other statistic / data field name (write r = stats.returns); every statistic is read
+  from a variable you set with `stats = generate_stats(alpha);` FIRST (there is no built-in `stats`);
+  self_corr takes a statistic such as stats.returns, never `alpha` itself; reduce_* is applied ONLY to what
+  self_corr(...) returns (reduce_sum(w) of a weight gives one number per day and fails); do NOT normalise
+  the weights yourself (no w / reduce_sum(w), w / ts_sum(w), w / group_sum(w)): the platform does that;
+  numbers are written out (0.000001, never 1e-6); signed_power does not work on per-alpha statistics.
 """
 
 
@@ -1309,7 +1359,7 @@ class SuperLab:
                                       priority=1.0):
                     added_s += 1
             for item in (reply.data.get("combos") or [])[: int(self.c("llm_combos", 4))]:
-                expression = str(item.get("expression") or "").replace("\r\n", "\n").strip()
+                expression = repair_combo(str(item.get("expression") or ""))
                 if combo_problem(expression) is None:
                     cur = self.conn.execute(
                         "INSERT OR IGNORE INTO super_combos(expression, expr_key, source, rationale, created_at) "

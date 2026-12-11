@@ -72,6 +72,7 @@ class Authenticator:
         self._bg_blocked = False      # a background login was tried for this expiry: do not try again
         self._base_threshold = settings.relogin_threshold_seconds if interactive else 60.0
         self._threshold = self._base_threshold
+        self._stale_logged: object = None
         self.state = AuthState()
 
     def remaining(self) -> float:
@@ -155,7 +156,11 @@ class Authenticator:
             return False
         left = float(data.get("expires_at_epoch") or 0) - self._wall()
         if left < self._threshold:
-            logger.info("Saved session has %.0f s left, logging in fresh", max(left, 0))
+            # An agent that waits for a login asks this every half minute: say it once per saved session, not each time.
+            stamp = data.get("expires_at_epoch")
+            if stamp != self._stale_logged:
+                self._stale_logged = stamp
+                logger.info("Saved session has %.0f s left, logging in fresh", max(left, 0))
             return False
         SessionStore.apply(data, self._cookies)
         try:

@@ -337,12 +337,39 @@ class RobustLab:
         marks = ", ".join("?" for _ in verdicts)
         rows = self.conn.execute(
             f"SELECT c.alpha_id FROM agent_candidates c WHERE c.verdict IN ({marks}) AND c.status = 'done' AND c.alpha_id IS NOT NULL "
-            "AND c.stage != 'robust' AND COALESCE(c.sharpe, 0) >= ? AND NOT EXISTS (SELECT 1 FROM robust_checks r "
+            # not by itself for a Region Agnostic candidate (region ALL): each of its test simulations is four
+            "AND c.stage != 'robust' AND c.region != 'ALL' AND COALESCE(c.sharpe, 0) >= ? AND NOT EXISTS (SELECT 1 FROM robust_checks r "
             "WHERE r.alpha_id = c.alpha_id) ORDER BY (c.verdict = 'ready') DESC, c.sharpe DESC, c.cand_id LIMIT ?",
             (*verdicts, float(self.c("auto.min_sharpe", 0) or 0), room)).fetchall()
+        picked = [alpha_id for (alpha_id,) in rows]
+        # `auto.fill_per_day`: on a day without finalists the check would test nothing. Up to this many automatic
+        # checks a day are then given to the best alphas that came close: the agent's own near-finalists first, then
+        # my own unsubmitted alphas in the vault with no failed check. 0 = finalists only (as before).
+        fill = min(int(self.c("auto.fill_per_day", 0) or 0) - used - len(picked), room - len(picked))
+        if fill > 0:
+            floor = float(self.c("auto.fill_min_sharpe", 1.0) or 0)
+            near = [str(v) for v in (self.c("auto.fill_verdicts", ["passing", "candidate", "promising"]) or [])]
+            if near:
+                picked += [r[0] for r in self.conn.execute(
+                    f"SELECT c.alpha_id FROM agent_candidates c WHERE c.verdict IN ({', '.join('?' for _ in near)}) "
+                    "AND c.status = 'done' AND c.alpha_id IS NOT NULL AND c.stage NOT IN ('robust', 'universe') "
+                    "AND c.region != 'ALL' AND COALESCE(c.sharpe, 0) >= ? AND NOT EXISTS (SELECT 1 FROM robust_checks r "
+                    "WHERE r.alpha_id = c.alpha_id) ORDER BY c.score DESC, c.sharpe DESC, c.cand_id LIMIT ?",
+                    (*near, floor, fill)) if r[0] not in picked]
+            if len(picked) - len(rows) < fill and self.c("auto.fill_own", True):
+                picked += [r[0] for r in self.conn.execute(
+                    # "+" keeps SQLite on the Sharpe index: 0.02 s on 137,000 alphas, 11 s when it walked them by status
+                    "SELECT a.alpha_id FROM alphas a WHERE +a.type IN ('REGULAR', 'RA_CHILD') AND +a.status = 'UNSUBMITTED' "
+                    "AND a.regular_code IS NOT NULL AND a.is_sharpe >= ? AND COALESCE(a.hidden, 0) = 0 "
+                    "AND EXISTS (SELECT 1 FROM alpha_checks k WHERE k.alpha_id = a.alpha_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM alpha_checks k WHERE k.alpha_id = a.alpha_id AND k.result = 'FAIL') "
+                    "AND NOT EXISTS (SELECT 1 FROM robust_checks r WHERE r.alpha_id = a.alpha_id) "
+                    # what the agent simulated itself was judged above, by its verdict
+                    "AND NOT EXISTS (SELECT 1 FROM agent_candidates c WHERE c.alpha_id = a.alpha_id) "
+                    "ORDER BY a.is_sharpe DESC LIMIT 50", (floor,)) if r[0] not in picked][:max(fill - (len(picked) - len(rows)), 0)]
         added = 0
         with Transaction(self.conn):
-            for (alpha_id,) in rows:
+            for alpha_id in picked[:room]:
                 added += request_check(self.conn, alpha_id, "auto", now)
         if added:
             self._summary = None
@@ -374,7 +401,8 @@ class RobustLab:
                 store_alphas(self.conn, [alpha], "robust", self.e.now_iso())
             row = self.e._alpha_as_row(alpha_id)
         if row is None:
-            return "only REGULAR alphas with a formula are checked here (not a SuperAlpha)"
+            return ("only REGULAR alphas with a formula are checked here (not a SuperAlpha, and not the parent of a Region "
+                    "Agnostic alpha: check one of its regional children)")
         stats = self.conn.execute("SELECT is_sharpe, is_fitness, is_turnover, is_returns, is_drawdown, is_margin FROM alphas "
                                   "WHERE alpha_id = ?", (alpha_id,)).fetchone()
         names = ("sharpe", "fitness", "turnover", "returns", "drawdown", "margin")

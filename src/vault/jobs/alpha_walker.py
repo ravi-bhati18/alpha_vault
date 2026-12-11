@@ -78,9 +78,14 @@ class AlphaWalker:
     def pages(self, filters: dict[str, Any], cursor: dict[str, Any]) -> Iterator[Page]:
         pending = [tuple(w) for w in cursor["pending"]]
         offset = int(cursor.get("offset", 0))
+        # First pages of the windows that come next, fetched while this window's other pages were. Measured in the
+        # public edition (9 Dec 2026, 137,526 alphas): 449 of 1,525 requests were a window's first page, fetched
+        # one after another at 5.6 s each, so the sync ran at 17 requests a minute where the server allows 30.
+        ahead: dict[tuple[str, str], tuple[requests.Response, Any]] = {}
         while pending:
             start, end = pending[0]
-            resp, body = self._fetch(filters, start, end, offset)
+            resp, body = ahead.pop((start, end)) if offset == 0 and (start, end) in ahead \
+                else self._fetch(filters, start, end, offset)
             count = int(body.get("count") or 0)
             items = list(body.get("results") or [])
             truncated = False
@@ -102,10 +107,17 @@ class AlphaWalker:
             limit = min(count, self.window_cap)
             fetched = [(offset, resp, body, items)]
             rest = list(range(offset + len(items), limit, self.page_size)) if len(items) == self.page_size else []
-            if rest and self.workers > 1:
-                with ThreadPoolExecutor(max_workers=min(self.workers, len(rest))) as pool:
-                    results = list(pool.map(lambda off: self._fetch(filters, start, end, off), rest))
+            # asked for only when none of the next windows is here yet, so they are fetched together and not one
+            # behind the other (a window that was split leaves its later neighbours waiting in `ahead`)
+            nxt = [w for w in pending[1:1 + self.workers] if w not in ahead] if self.workers > 1 else []
+            if len(nxt) < min(self.workers, len(pending) - 1):
+                nxt = []
+            if (rest or nxt) and self.workers > 1:
+                jobs = [(start, end, off) for off in rest] + [(w[0], w[1], 0) for w in nxt]
+                with ThreadPoolExecutor(max_workers=min(self.workers, len(jobs))) as pool:
+                    results = list(pool.map(lambda job: self._fetch(filters, *job), jobs))
                 fetched += [(off, r, b, list(b.get("results") or [])) for off, (r, b) in zip(rest, results)]
+                ahead.update(zip(nxt, results[len(rest):]))
 
             for off, r, b, page_items in fetched:
                 offset = off + len(page_items)

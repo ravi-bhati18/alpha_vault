@@ -28,7 +28,7 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 
 | Tab | What it is for |
 | --- | --- |
-| Overview | Today's simulations, the funnel, the data vault with **Sync data** and **Sync alphas**. |
+| Overview | Today's simulations, the funnel, the data vault with **Sync data** and **Sync alphas**. (The **Sync** button at the top of every tab does both.) |
 | Research | Where the agent works: region, delay, primary universe, testing universes, data categories. Start, pause, stop. |
 | Research: First looks | First looks at data fields never simulated: coverage per data category, signals found, the AI team. |
 | Research: Idea library | The idea templates in use. |
@@ -53,6 +53,10 @@ be more careful than the rules, never less. The test simulations go first in the
 the daily quota. The limits are preferences in the *Settings* tab (group *Robustness check*), not platform
 rules: set them before you rely on a verdict. Nothing is submitted. Details: `docs/robustness.md`.
 
+On a day when the agent has no finalist, up to three automatic checks go to the best alphas that came close:
+its near-finalists first, then your own unsubmitted alphas in the vault that have no failed check. The number
+is on the tab (*with no finalists, check the best*); 0 means finalists only.
+
 ## Primary and testing universes
 
 On *Research* each region has a **primary universe** (where the agent searches) and **Also test in** (other
@@ -62,6 +66,25 @@ You can also type alpha ids of your own alphas to have them tested the same way.
 
 How much of the Sharpe a test must keep is `guard.test_universe_keep` in the settings. It is a preference,
 not a platform rule: set it to what you consider "still works".
+
+## Region ALL (Region Agnostic alphas)
+
+Region **ALL** on the Research tab is not a fifth region. It is BRAIN's Region Agnostic simulation: one
+expression is run in USA, EUR, ASI and GLB at once (delay 1; universe LARGE, MEDIUM or SMALL), and the result
+is a *parent* alpha without statistics of its own plus one *child* alpha per region.
+
+- The agent reads the children. A candidate's Sharpe, fitness and alpha id are those of its **second best
+  region**, because BRAIN takes a Region Agnostic alpha when at least two regions pass. The Alphas tab shows
+  every region's Sharpe ("Region Agnostic: 2 of 4 regions pass").
+- One such simulation takes the simulation slots of its children and counts as four in the daily limit.
+- The agent researches region ALL only if you tick it. It is never picked automatically.
+- A child is an alpha of its region: it can go through the Robustness check and it is in your vault with its
+  own statistics. The parent is kept, but not counted in statistics.
+- Data fields: a Region Agnostic simulation uses fields that exist in more than one region. A field that does
+  not is refused by the platform, and the agent shows the platform's message.
+
+The author could not run a Region Agnostic simulation against the live platform. The rules above are the
+platform's Learn page ("Region Agnostic Alpha"); what the platform answers is shown as it comes.
 
 ## LLM providers (optional)
 
@@ -80,8 +103,11 @@ Made for free keys:
 - **Short prompts.** The plan prompt is cut to what a model needs, about half the tokens. A prompt that is
   still too long for one service (some free keys count tokens per minute) goes to the next one, and the size is
   remembered.
-- **The Claude CLI is not used.** `research.claude_cli: false` in `config/agent.yaml`. If you have a Claude plan
-  and want it, set it to `true` and add `{name: claude, type: claude_cli}` to the provider list.
+- **The Claude Code CLI is optional.** It is not in the list a new installation starts with. If Claude Code is
+  installed on your computer, press **Add Claude Code CLI** on the Settings tab (AI providers), then **Save
+  providers** and **Test**. It needs no API key: it uses your own Claude login (`claude auth login` in a
+  terminal, once). How many requests you get is what your Claude plan allows; when it has none left, the next
+  provider in your list answers. `research.claude_cli: false` hides it.
 
 The switches are `research.free_pacing`, `research.compact_prompts` and `research.temperature`.
 

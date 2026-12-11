@@ -262,7 +262,8 @@ class ClaudeCLI:
 
     def run(self, args: list[str], stdin: str | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
         if not self.cli_path:
-            raise LLMNotLoggedIn("Claude CLI not found. Install Claude Code or set cli_path for the claude provider.")
+            raise LLMNotLoggedIn("Claude CLI not found. Install Claude Code (claude.com/claude-code), sign in once by running "
+                                 "`claude` in a terminal, or set research.cli_path to where it is.")
         self.workdir.mkdir(parents=True, exist_ok=True)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         return subprocess.run([self.cli_path, *args], input=stdin, capture_output=True, text=True, encoding="utf-8",
@@ -313,7 +314,8 @@ class ClaudeCLI:
             message = str(envelope.get("result") or envelope.get("terminal_reason") or "unknown error")
             low = message.lower()
             if "not logged in" in low or "/login" in low:
-                raise LLMNotLoggedIn("Claude CLI is not logged in. Run `vault llm login` once.")
+                raise LLMNotLoggedIn("Claude CLI is not logged in. Open a terminal and run `claude auth login` once "
+                                     "(the same as `vault llm login`).")
             if any(word in low for word in QUOTA_WORDS):
                 raise LLMQuota(f"Claude plan limit: {message[:200]}", seconds_until_reset(message))
             raise LLMError(f"Claude: {message[:300]}")

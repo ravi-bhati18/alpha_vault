@@ -108,6 +108,33 @@ class Evaluation:
     passing: bool
 
 
+RA_REGION = "ALL"       # Region Agnostic simulations: settings region ALL, universe LARGE / MEDIUM / SMALL, delay 1
+RA_CHILDREN = 4         # one child alpha per region: USA, EUR, ASI, GLB
+
+
+def ra_pick(parent: dict[str, Any], children: list[dict[str, Any]],
+            fallback_limits: tuple[float | None, float | None]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """The child a Region Agnostic candidate is judged on, and what each region showed.
+
+    The platform's rule (Learn page "Region Agnostic Alpha", Submission Tests): at least two child alphas must
+    pass. So the candidate is as good as its second best region: with one region only, that one (and it cannot
+    pass). Children are ordered by passing first, then by score."""
+    seen = []
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        ev = evaluate(child, fallback_limits)
+        settings = child.get("settings") or {}
+        seen.append((bool(ev.passing), ev.score if ev.score is not None else -9.0, child,
+                     {"region": settings.get("region"), "universe": settings.get("universe"), "alpha_id": child.get("id"),
+                      "sharpe": ev.sharpe, "fitness": ev.fitness, "passing": bool(ev.passing), "fails": list(ev.fails)}))
+    seen.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    info = {"parent": parent.get("id"), "passing": sum(1 for item in seen if item[0]), "regions": [item[3] for item in seen]}
+    if not seen:
+        return None, info
+    return seen[min(1, len(seen) - 1)][2], info
+
+
 def evaluate(alpha: dict[str, Any], fallback_limits: tuple[float | None, float | None] = (None, None)) -> Evaluation:
     """Score an alpha with the limits the platform itself reports in its checks."""
     is_ = alpha.get("is") or {}
@@ -267,8 +294,9 @@ class Engine:
         day = self.today()
         strict = bool(self.c("quota.count_failed", False))
         status = "" if strict else "AND status IN ('done', 'running') "
-        paid = self.conn.execute(f"SELECT COUNT(*) FROM agent_candidates WHERE sim_day = ? AND free = 0 {status}",
-                                 (day,)).fetchone()[0]
+        # a Region Agnostic simulation (region ALL) counts once per child, taken as all four regions
+        paid = self.conn.execute(f"SELECT COALESCE(SUM(CASE WHEN region = '{RA_REGION}' THEN {RA_CHILDREN} ELSE 1 END), 0) "
+                                 f"FROM agent_candidates WHERE sim_day = ? AND free = 0 {status}", (day,)).fetchone()[0]
         if self.c("superalpha.count_in_quota", True):      # SuperAlpha simulations count too
             paid += self.conn.execute(f"SELECT COUNT(*) FROM super_candidates WHERE sim_day = ? {status}", (day,)).fetchone()[0]
         return paid + (int(self.get_state(f"retried:{day}", "0") or 0) if strict else 0)
@@ -423,7 +451,11 @@ class Engine:
                 if len(chosen) >= int(self.c("scope.auto_top_n", 4)):
                     break
             if not chosen and valid:
-                chosen = [sorted(valid.values())[0]]
+                # No alphas yet to tell: USA TOP3000 delay 1 where the account has it, else the first region that is
+                # not ALL (region ALL = Region Agnostic simulations, four regions at once: a choice, never a default).
+                usual = valid.get(("USA", 1, "TOP3000"))
+                rest = sorted(c for c in valid.values() if c.region != RA_REGION) or sorted(valid.values())
+                chosen = [usual or rest[0]]
         targets = []
         for combo in chosen:
             target = self._target(combo)
@@ -983,7 +1015,8 @@ class Engine:
         columns = ", ".join(HISTORY_COLUMNS.values())
         row = self.conn.execute(
             f"SELECT regular_code, instrument_type, region, delay, universe, {columns} FROM alphas WHERE alpha_id = ? "
-            f"AND type = 'REGULAR' AND regular_code IS NOT NULL", (alpha_id,)).fetchone()
+            # a child of a Region Agnostic alpha is a regular alpha of its region (Learn page "Region Agnostic Alpha")
+            f"AND type IN ('REGULAR', 'RA_CHILD') AND regular_code IS NOT NULL", (alpha_id,)).fetchone()
         if row is None:
             return None
         out: dict[str, Any] = {"region": row["region"], "delay": row["delay"], "universe": row["universe"], "stage": "manual",
@@ -1456,7 +1489,25 @@ class Engine:
                 self.quota.note_result(bool(row["free"]), False, key)
                 self.explorer.ledger.note_result(row["region"], row["delay"], used, False, None, bool(row["free"]))
                 return
+            ra = None
+            children = result.alpha.pop("_ra_children", None)
+            if children is not None:
+                # Region Agnostic: the parent and every child go into the vault; the candidate is judged on the
+                # SECOND best region, because the platform takes the alpha only when two regions pass.
+                store_alphas(self.conn, [result.alpha, *children], "agent", now)
+                picked, ra = ra_pick(result.alpha, children, self.limits.get(row["delay"], (None, None)))
+                for _ in range(max(len(children) - 1, 0)):
+                    self.quota.note_result(bool(row["free"]), True, key)
+                if picked is None:
+                    self.conn.execute("UPDATE agent_candidates SET status = 'failed', error = ?, error_class = ?, finished_at = ? "
+                                      "WHERE cand_id = ?", ("the region-agnostic simulation returned no regional alpha",
+                                                           classify("no result"), now, row["cand_id"]))
+                    self.quota.note_result(bool(row["free"]), False, key)
+                    return
+                result.alpha = picked
             ev = evaluate(result.alpha, self.limits.get(row["delay"], (None, None)))
+            if ra is not None and ra["passing"] < 2:
+                ev.passing = False           # fewer than two regions pass: not submittable as a Region Agnostic alpha
             self.quota.note_result(bool(row["free"]), True, key)
             if row["stage"] not in ("robust", "universe"):      # a neighbour or a universe test says nothing new about the field
                 self.explorer.ledger.note_result(row["region"], row["delay"], used, True, ev.score, bool(row["free"]))
@@ -1502,6 +1553,8 @@ class Engine:
                        finished_at = ? WHERE cand_id = ?""",
                 (verdict, result.alpha.get("id"), ev.sharpe, ev.fitness, ev.turnover, ev.returns, ev.drawdown,
                  ev.margin, ev.score, ",".join(ev.fails), ",".join(ev.warnings), now, row["cand_id"]))
+            if ra is not None:
+                self.conn.execute("UPDATE agent_candidates SET region_json = ? WHERE cand_id = ?", (json.dumps({"ra": ra}), row["cand_id"]))
             if facts is not None:
                 self.conn.execute("UPDATE agent_candidates SET region_json = ? WHERE cand_id = ?", (json.dumps(facts), row["cand_id"]))
                 if not good and row["stage"] != "universe":
@@ -1903,6 +1956,8 @@ class Engine:
                 batch = [r for r in batch if r not in blocked]
                 if not batch:
                     continue
+            if batch and batch[0]["region"] == RA_REGION:
+                batch = batch[:1]            # one Region Agnostic simulation is already four simulations (one per region)
             # Which of them the platform will count. A free one whose universe lost its free status counts.
             rows, counted, unfree = [], 0, []
             for r in batch:
@@ -1920,6 +1975,9 @@ class Engine:
                     continue
                 break
             weight = self.scheduler.slot_weight(rows[0]["region"])
+            free_sent = len(rows) - counted
+            if rows[0]["region"] == RA_REGION:
+                counted *= RA_CHILDREN       # the daily limit counts every child (Learn page "Region Agnostic Alpha")
             if weight > 1 and not self.pool.has_slot(weight):
                 break                        # a GLB batch takes two slots: wait until two are free
             payloads = [{"type": "REGULAR", "settings": json.loads(r["settings_json"]), "regular": r["expression"]}
@@ -1938,7 +1996,7 @@ class Engine:
                     self.conn.execute(
                         f"UPDATE agent_candidates SET status = 'failed', error = ?, error_class = 'rejected', finished_at = ? "
                         f"WHERE cand_id IN ({marks})", (outcome.error[:500], now, *ids))
-                self.quota.note_post(outcome.headers, counted, len(ids) - counted, outcome.ok, outcome.exhausted)
+                self.quota.note_post(outcome.headers, counted, free_sent, outcome.ok, outcome.exhausted)
             self.scheduler.invalidate()
             if outcome.ok:
                 self.submitted += len(ids)

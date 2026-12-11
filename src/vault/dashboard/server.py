@@ -31,7 +31,7 @@ from vault.agent.osmosis import OPEN as OSMOSIS_OPEN, lock_times, request_run as
 import re
 
 from vault.agent import free_tier
-from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, key_hint,
+from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, find_cli, key_hint,
                              url_slots, claude_cli_allowed, default_providers,
                              write_env_key)
 from vault.agent.settings import EDITABLE, coerce, get_path, load_agent_config, load_file, load_overrides
@@ -104,6 +104,8 @@ class Api:
         self.ideate_status: dict[str, Any] = {"state": "idle"}
         self._sync_proc: subprocess.Popen | None = None
         self.spc_draft: dict[str, Any] = {"state": "idle"}
+        self._spc_running: set[int] = set()      # prompts a thread of THIS process is testing
+        self._spc_swept = False
         self.code = code_stamp(settings.root)        # the code this dashboard started with
         self._restarting = False
         self._gemini_model: str | None = None
@@ -303,15 +305,24 @@ class Api:
         return out
 
     def start_sync(self, kind: str) -> dict[str, Any]:
-        if kind not in SYNC_KINDS:
+        if kind not in SYNC_KINDS and kind != "all":
             return {"ok": False, "message": "Unknown sync"}
-        jobs, what = SYNC_KINDS[kind]
         conn = self.conn()
         try:
-            if self.sync_view(conn)["running"]:
+            state = self.sync_view(conn)
+            if state["running"]:
                 return {"ok": False, "message": "A sync is already running. It continues in the background."}
         finally:
             conn.close()
+        if kind == "all":
+            # The Sync button at the top: both, one after the other. Alphas first (a few minutes once the history
+            # is in), except in a vault whose data was never synced: the agent cannot work without the data.
+            order = ("alphas", "data") if state["kinds"]["data"]["last"] else ("data", "alphas")
+            jobs = ",".join(SYNC_KINDS[k][0] for k in order)
+            what = "your alphas (submitted, and the new or changed simulations) and the data (settings, operators, datasets, " \
+                   "data fields that changed)" if order[0] == "alphas" else "the data first (settings, operators, datasets, data fields), then your alphas"
+        else:
+            jobs, what = SYNC_KINDS[kind]
         if self.session()["seconds_left"] < 120:
             return {"ok": False, "message": "No valid BRAIN session. Log in first (button at the top), then sync."}
         logs = self.settings.logs_dir
@@ -667,6 +678,8 @@ class Api:
                          "max_calls_per_day": item.get("max_calls_per_day"), "calls_today": used.get(name, 0),
                          "state": state.get("state"), "detail": state.get("detail"),
                          "cooldown_seconds": state.get("cooldown_seconds", 0)})
+            if kind == "claude_cli":      # is the program there at all? (whether it is signed in shows at "Test")
+                rows[-1]["cli_found"] = bool(find_cli(str(get_path(cfg, "research.cli_path", "") or "")))
         names = {r["name"] for r in rows}
         presets = [{"name": n, "key_env": p.get("key_env", ""), "key_url": p.get("key_url", ""), "base_url": p["base_url"],
                     "free": n in FREE_PRESETS, "needs": [{"env": e, "set": have(e)} for e in url_slots(p["base_url"])]}
@@ -674,7 +687,8 @@ class Api:
         free = [{"name": n, "key_url": PRESETS[n].get("key_url", ""), "listed": n in names}
                 for n in FREE_PRESETS if PRESETS[n].get("key_env")]
         if "claude" not in names and claude_ok:
-            presets.insert(0, {"name": "claude", "key_env": "", "key_url": "", "base_url": "Claude Code CLI on your plan"})
+            presets.insert(0, {"name": "claude", "key_env": "", "key_url": "", "base_url": "Claude Code CLI, your own Claude login",
+                               "cli_found": bool(find_cli(str(get_path(cfg, "research.cli_path", "") or "")))})
         def ready(preset: str | None) -> bool:      # every .env value the preset needs is there
             p = PRESETS.get(preset or "")
             return bool(p) and (not p.get("key_env") or have(p["key_env"])) and all(have(n) for n in url_slots(p["base_url"]))
@@ -1175,7 +1189,7 @@ class Api:
         try:
             cfg = load_agent_config(conn, self.settings.root)
             beat = self.heartbeat(conn)
-            want = ("enabled", "auto.enabled", "auto.min_sharpe", "auto.per_day", "max_sims", "llm.enabled")
+            want = ("enabled", "auto.enabled", "auto.min_sharpe", "auto.per_day", "auto.fill_per_day", "max_sims", "llm.enabled")
             settings = {key: get_path(cfg, f"robustness.{key}") for key in want}
             try:
                 rows = conn.execute(
@@ -1643,7 +1657,14 @@ class Api:
     def spc_view(self) -> dict[str, Any]:
         conn = self.conn()
         try:
-            others = [p.name for p in self._spc_chain(conn).providers if p.available()]
+            if not self._spc_swept:
+                # A test runs in a thread of the dashboard. One that was running when the dashboard closed left its
+                # prompt on "testing" for good: no button worked on it any more. Found once, when the tab opens.
+                self._spc_swept = True
+                conn.execute("UPDATE spc_prompts SET status = 'draft', note = ? WHERE status = 'testing'",
+                             ("The test was interrupted (the dashboard was closed while it ran). Press Test again.",))
+            # the providers are built from the config and .env: not again on every 5-second refresh of the page
+            others = self.cached("spc testers", 20, lambda: [p.name for p in self._spc_chain(conn).providers if p.available()])
             return {**spc.view(conn, self.settings.root), "gemini": bool(self._gemini_key()), "testers": others,
                     "draft": self.spc_draft}
         finally:
@@ -1703,9 +1724,11 @@ class Api:
         if not key and not any(p.available() for p in chain.providers):
             return {"ok": False, "message": "No LLM can run the test. Add a key under Settings (the free Gemini key also "
                                             "searches the web), or run the prompt in the chat of your model and paste the output here."}
-        if row["status"] == "testing":
+        pid, text = row["prompt_id"], row["text"]
+        if pid in self._spc_running:
             return {"ok": False, "message": "This prompt is being tested."}
-        pid, text, before = row["prompt_id"], row["text"], row["status"]
+        before = row["status"] if row["status"] != "testing" else "draft"      # "testing" without a thread: left over
+        self._spc_running.add(pid)
         conn.execute("UPDATE spc_prompts SET status = 'testing', note = NULL WHERE prompt_id = ?", (pid,))
 
         def work() -> None:
@@ -1725,11 +1748,13 @@ class Api:
                     reply = chain.ask_text(spc.TEST_SYSTEM, text, "review", web=True,
                                            on_error=lambda name, message: problems.append(f"{name}: {message[:160]}"))
                     web = bool(reply.data.get("web"))
-                    output, model, source = reply.data["text"], reply.model, reply.provider + ("" if web else " (no web search)")
+                    output, model, source = reply.data.get("text"), reply.model, reply.provider + ("" if web else " (no web search)")
                     note = ((f"{problems[0]}. " if problems and problems[0].startswith("Gemini") else "")
                             + f"Run on {reply.provider} ({reply.model}) "
                             + ("with web search." if web else "WITHOUT web search: the format check counts, but the stocks come "
                                "from the model's memory, not from today's facts. Compare stability only between runs of one kind."))
+                if not str(output or "").strip():      # an empty answer is a failed test, not an output to validate
+                    raise ValueError(f"{source or 'the model'} returned an empty answer")
                 # the note first: the status leaves 'testing' in record_output, and a reader must find both together
                 own.execute("UPDATE spc_prompts SET note = ? WHERE prompt_id = ?", (note, pid))
                 spc.record_output(own, pid, output, source, model)
@@ -1738,6 +1763,7 @@ class Api:
                 own.execute("UPDATE spc_prompts SET status = ?, note = ? WHERE prompt_id = ?",
                             (before, f"Test failed: {reason[:500]}", pid))
             finally:
+                self._spc_running.discard(pid)
                 own.close()
 
         threading.Thread(target=work, daemon=True).start()

@@ -262,8 +262,23 @@ class SimulationPool:
             message, detail = failure_text(sim)
             return SimResult(cand_id, error=message, detail=detail)
         try:
-            return SimResult(cand_id, alpha=self.client.request("GET", f"/alphas/{alpha_id}").json())
+            alpha = self.client.request("GET", f"/alphas/{alpha_id}").json()
         except RetryExhaustedError:
             raise
         except ApiError as exc:
             return SimResult(cand_id, error=f"alpha {alpha_id} not readable: {exc}")
+        # A Region Agnostic simulation (region ALL) gives a parent alpha without statistics of its own and one child
+        # alpha per region (Learn page "Region Agnostic Alpha"): the results are on the children.
+        children = alpha.get("children") if isinstance(alpha, dict) else None
+        if isinstance(children, list) and children and (str(alpha.get("type") or "").startswith("RA") or not alpha.get("is")):
+            read = []
+            for child in children[:8]:
+                child_id = child.get("id") if isinstance(child, dict) else child
+                try:
+                    read.append(self.client.request("GET", f"/alphas/{child_id}").json())
+                except RetryExhaustedError:
+                    raise
+                except ApiError as exc:
+                    logger.warning("child alpha of a region-agnostic simulation not readable: %s", exc)
+            alpha["_ra_children"] = read
+        return SimResult(cand_id, alpha=alpha)

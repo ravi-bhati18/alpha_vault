@@ -568,3 +568,21 @@ def test_dashboard_saves_the_neutralization_choice(world, tmp_path):
     assert not api.save_super_scope({"targets": "auto", "neutralizations": ["SIDEWAYS"]})["ok"]
     assert api.save_super_scope({"targets": "auto", "neutralizations": []})["ok"]                 # nothing ticked: no restriction
     assert get_path(load_agent_config(conn, tmp_path), "superalpha.neutralizations") == []
+
+
+def test_slips_of_a_model_are_put_right_and_what_brain_refused_is_stopped_before_a_simulation():
+    """Every case is an error BRAIN returned for a combo an LLM wrote in the public edition (9-11 Dec 2026:
+    32 of 54 such combos were switched off after their simulations failed)."""
+    from vault.agent.superalpha import combo_problem, repair_combo
+    fixed = repair_combo("w = ts_mean(stats.returns, 60); combo_a(alpha, nlength = 250, mode = 'algo1') * w")
+    assert fixed.startswith("stats = generate_stats(alpha);") and combo_problem(fixed) is None       # stats never defined
+    assert repair_combo("combo_a(alpha=alpha, nlength=250, mode='algo1')") == "combo_a(alpha, nlength=250, mode='algo1')"
+    fixed = repair_combo("stats = generate_stats(alpha); w = 1 / (ts_std_dev(stats.returns, 120) + 1e-4); w")
+    assert "0.0001" in fixed and "1e-4" not in fixed and combo_problem(fixed) is None                # numbers written out
+    good = "stats = generate_stats(alpha); r = stats.returns; ts_ir(r, 250)"
+    assert repair_combo(good) == good                                                                # nothing to repair
+    assert "reduce" in combo_problem("stats = generate_stats(alpha); w = ts_mean(stats.returns, 60); w / reduce_sum(w)")
+    assert "generate_stats" in combo_problem("stats = generate_stats(alpha); s = stats; r = s.returns; ts_mean(r, 60)")
+    assert "scientific" in combo_problem("stats = generate_stats(alpha); ts_mean(stats.returns, 60) + 1e-6").lower() \
+        or combo_problem("stats = generate_stats(alpha); ts_mean(stats.returns, 60) + 1e-6") is not None
+

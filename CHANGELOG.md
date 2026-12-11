@@ -1,5 +1,48 @@
 # Changes
 
+## 0.4.0
+
+- **Region ALL is understood as what it is: a Region Agnostic simulation.** One simulation runs the expression in
+  USA, EUR, ASI and GLB and gives a parent alpha without statistics and one alpha per region. Before, the agent
+  read only the parent and called every such result weak. Now it reads the regional alphas, keeps all of them in
+  your vault, and judges the candidate on its **second best region**, because BRAIN takes a Region Agnostic
+  alpha when at least two regions pass. The Alphas tab shows every region's Sharpe. Such a simulation takes the
+  slots of its children, is sent alone (not in a batch) and counts as four in the daily limit. Region ALL is
+  never chosen for you: it is researched only if you tick it on the Research tab. A regional child can be put
+  through the Robustness check like any alpha of that region; the parent is left out of statistics.
+  Not checked against the live platform by the author: if BRAIN refuses the simulation, its own message is
+  shown on the candidate.
+- **Research writes new things instead of the same things.** The plan prompt now lists the expressions already
+  simulated on the dataset, with their Sharpe, and asks for another construction. When half or more of a plan
+  is refused (unknown operator, wrong inputs, already simulated), the model is told why, once, and writes
+  replacements. The real reason of a refusal is logged (it used to read "already simulated" for everything).
+  `negate(x)` is rewritten to BRAIN's `reverse(x)` instead of being thrown away.
+- **SuperAlpha combos written by an LLM stop failing on BRAIN.** Harmless slips are put right before the
+  simulation (`stats` used but never defined, `combo_a(alpha=alpha, ...)`, numbers like `1e-6`), and what BRAIN
+  refused is stopped locally (per-day `reduce_*` values mixed with per-alpha weights, statistics read from a
+  name that is not `generate_stats(alpha)`).
+- **Robustness check on a day without finalists.** Up to three automatic checks a day now go to the best alphas
+  that came close: the agent's near-finalists first, then your own unsubmitted alphas without a failed check.
+  The number is on the tab ("with no finalists, check the best"); 0 = finalists only.
+- **Claude Code CLI as an AI provider.** Settings tab, AI providers: **Add Claude Code CLI**. No API key: it
+  uses the Claude login of the Claude Code installed on your computer, and as many requests as your plan
+  allows. The tab shows whether Claude Code was found.
+- **Faster sync.** Alphas: the first pages of the next date windows are fetched together (they were fetched
+  one behind the other; in a measured run that was 449 of 1,525 requests), and submitted alphas are paged in
+  parallel like the others. Data fields: a large dataset of a market that does not come whole (region ALL) is
+  asked for in one request instead of 50 fields at a time, with the paged download as the way back. The
+  platform's own limit of 30 requests a minute stays the ceiling.
+- **A Sync button at the top** of every tab: one press brings alphas and data up to date and shows how far it
+  is. The two buttons on Overview are still there.
+- **Buttons.** A pressed button shows that its request is on the way and cannot be pressed twice. The page's
+  5-second refresh no longer redraws under your finger (a redraw between press and release lost the click) and
+  leaves the page alone when nothing changed. Cards, the header, dialogs and buttons have depth; buttons answer
+  to hover, press and keyboard focus.
+- **SPC.** A prompt whose test was running when the dashboard closed is released ("Press Test again") instead of
+  staying on "testing" for good. An empty answer of a model is a failed test, not an output. The character
+  counter uses the real limit.
+- A logged-out agent writes "Saved session has N s left" once, not every half minute.
+
 ## 0.3.2
 
 - **Fixed: "Check for updates" on Windows stopped with "the program folder is in use".** The app started the

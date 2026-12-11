@@ -26,6 +26,7 @@ class FakeMarkets:
         self.refused: set[tuple] = set()  # markets answered with HTTP 400
         self.short: dict[tuple, int] = {}  # (region, delay, universe, dataset) -> fields missing from the whole answer
         self.interrupt_on_bulk = None
+        self.whole, self.whole_ok = [], True   # datasets asked for in one request, and whether the platform gives them so
 
     @staticmethod
     def _params(request):
@@ -48,6 +49,11 @@ class FakeMarkets:
     def datafields(self, request):
         p = self._params(request)
         market = (p["region"], int(p["delay"]), p["universe"])
+        if "dataset.id" in p and "limit" not in p:      # one dataset asked for whole
+            assert request.headers["Accept"] == BULK_ACCEPT["Accept"] and "offset" not in p
+            self.whole.append((*market, p["dataset.id"]))
+            fields = self._fields(p["dataset.id"], FIELDS[p["dataset.id"]], market)
+            return (200, {"count": len(fields), "results": fields if self.whole_ok else fields[:20]}, {})
         if "dataset.id" in p:
             self.paged.append((*market, p["dataset.id"]))
             fields = self._fields(p["dataset.id"], FIELDS[p["dataset.id"]], market)
@@ -203,3 +209,27 @@ def test_without_the_switch_fields_are_paged_as_before(setup):
     ctx.settings = replace(ctx.settings, datafields={})
     run_job(DatafieldsJob(ctx))
     assert not fake.bulk and len(fake.paged) == 4 and count(ctx.conn, "SELECT COUNT(*) FROM datafields") == 40
+
+
+
+@pytest.mark.parametrize("whole_ok", [True, False])
+def test_a_large_dataset_of_a_market_that_does_not_come_whole_is_asked_for_in_one_request(setup, monkeypatch, whole_ok):
+    """Region ALL answers a whole-market request with nothing (public edition, 9 Dec 2026: 774 paged requests).
+    Its datasets are then asked for whole, one request each; a platform that does not do that is paged as before."""
+    ctx, fake, messages = setup
+    for name in ("big3", "big4", "big5"):
+        monkeypatch.setitem(FIELDS, name, 120)
+        fake.listed[name] = 120
+    run_job(DatasetsJob(ctx))
+    fake.empty.update({("USA", 0, "TOP3000"), ("USA", 0, "TOP500")})
+    fake.whole_ok = whole_ok
+    run_job(DatafieldsJob(ctx))
+    big = [d for *_, d in fake.paged if d.startswith("big")]
+    if whole_ok:
+        assert sorted(d for *_, d in fake.whole) == ["big3", "big4", "big5"] and not big     # 3 requests, not 9
+    else:
+        assert len(fake.whole) == 2 and len(big) == 9          # two tries, then this market is only paged
+    assert not any(d in ("pv1", "fund2") for *_, d in fake.whole)                             # one page anyway
+    assert count(ctx.conn, "SELECT COUNT(*) FROM datafields WHERE dataset_id LIKE 'big%' AND delay = 0 AND universe = 'TOP3000'") == 360
+    assert in_sync(ctx.conn) == count(ctx.conn, "SELECT COUNT(*) FROM datasets WHERE field_count > 0")
+    assert get_state(ctx.conn, "datafields")["status"] == "done"

@@ -143,3 +143,30 @@ def test_saved_session_is_what_the_agent_restores(tmp_path, make_client):
     assert client.get_json("/operators") == []
     assert "POST /authentication" not in adapter.paths()
     assert "t=good-cookie-value-1234567890" in adapter.calls[-1].headers["Cookie"]
+
+
+def test_the_script_of_the_page_parses():
+    """One stray brace stops the whole page (it shows the header and nothing else). Checked with node where
+    there is one; the page itself needs no node."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    import pytest
+
+    import vault.dashboard as dashboard
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    page = (Path(dashboard.__file__).parent / "index.html").read_text(encoding="utf-8")
+    script = re.search(r"<script>(.*)</script>", page, re.S).group(1)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "page.js"
+        path.write_text(script, encoding="utf-8")
+        result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-600:]
+    # what the page's own buttons need: the Sync button at the top and its handler
+    assert 'id="syncbtn"' in page and 'post("/api/sync",{kind:"all"})' in page

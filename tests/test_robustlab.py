@@ -387,3 +387,38 @@ def test_the_page_has_the_tab_and_talks_only_to_its_own_endpoint():
     page = (Path(dashboard.__file__).parent / "index.html").read_text(encoding="utf-8")
     assert 'RC="Robustness check"' in page and '[RC]:"/api/robust"' in page and 'post("/api/robust",{check:' in page
     assert "/submit" not in page                              # no button of the page can submit an alpha
+
+
+def test_on_a_day_without_finalists_a_few_of_the_best_are_checked_anyway(world, clock):
+    conn, _, server, _ = world
+    auto = {"enabled": True, "min_sharpe": 0, "per_day": 5, "every_seconds": 0}
+    engine = lab(world, clock, extra={"robustness": {"auto": auto, "max_sims": 0}})
+    finalist(engine, server, "N1", SOLID, sharpe=1.4, verdict="promising")
+    finalist(engine, server, "N2", SOLID.replace("60)", "61)"), sharpe=1.6, verdict="passing")
+    finalist(engine, server, "N3", SOLID.replace("60)", "62)"), sharpe=0.7, verdict="promising")      # under the floor
+    finalist(engine, server, "N4", SOLID.replace("60)", "63)"), sharpe=1.9, verdict="weak")           # not a near-finalist
+    mine = make_alpha("OWN1", {"regular": SOLID.replace("60)", "64)"), "settings": {**engine.targets[0].settings}},
+                      {"sharpe": 1.9, "fitness": 1.3, "turnover": 0.12})
+    mine["is"]["checks"] = [c for c in mine["is"]["checks"] if c["result"] == "PASS"]
+    failing = make_alpha("OWN2", {"regular": SOLID.replace("60)", "65)"), "settings": {**engine.targets[0].settings}},
+                         {"sharpe": 1.9, "fitness": 0.4})                                              # a failed check
+    server.alphas.update(OWN1=mine, OWN2=failing)
+    with db.Transaction(conn):
+        store_alphas(conn, [mine, failing], "test", NOW)
+    assert engine.robustlab.auto_intake() == 0                                  # auto.fill_per_day: 0 = finalists only
+
+    engine = lab(world, clock, extra={"robustness": {"auto": {**auto, "fill_per_day": 3}, "max_sims": 0}})
+    for name, verdict in (("N1", "promising"), ("N2", "passing")):
+        assert conn.execute("SELECT verdict FROM agent_candidates WHERE alpha_id = ?", (name,)).fetchone()[0] == verdict
+    assert engine.robustlab.auto_intake() == 3
+    # the agent's near-finalists by Sharpe, then my own alpha without a failed check
+    assert [r[0] for r in conn.execute("SELECT alpha_id FROM robust_checks ORDER BY check_id")] == ["N2", "N1", "OWN1"]
+    assert engine.robustlab.auto_intake() == 0                                  # three a day, and never the same alpha twice
+
+    # a finalist comes first and uses the fill's room
+    with db.Transaction(conn):
+        conn.execute("DELETE FROM robust_checks")
+    finalist(engine, server, "F1", SOLID.replace("60)", "66)"), sharpe=2.2)
+    assert engine.robustlab.auto_intake() == 3
+    assert conn.execute("SELECT alpha_id FROM robust_checks ORDER BY check_id LIMIT 1").fetchone()[0] == "F1"
+    assert conn.execute("SELECT COUNT(*) FROM robust_checks WHERE alpha_id = 'OWN1'").fetchone()[0] == 0

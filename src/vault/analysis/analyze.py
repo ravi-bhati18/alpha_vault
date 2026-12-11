@@ -32,7 +32,9 @@ def analyze(conn: sqlite3.Connection, only_new: bool = False) -> AnalyzeResult:
             for table in ("alpha_params", "alpha_operators", "alpha_datafields", "alpha_analysis"):
                 conn.execute(f"DELETE FROM {table}")
         rows = conn.execute("SELECT alpha_id, region, delay, regular_code, combo_code, selection_code FROM alphas "
-                            "WHERE alpha_id NOT IN (SELECT alpha_id FROM alpha_analysis)")
+                            "WHERE alpha_id NOT IN (SELECT alpha_id FROM alpha_analysis) "
+                            # the parent of a Region Agnostic alpha has no result of its own: its children are the alphas
+                            "AND COALESCE(type, '') != 'RA_PARENT'")
         for row in rows.fetchall():
             alphas += 1
             errors: list[str] = []

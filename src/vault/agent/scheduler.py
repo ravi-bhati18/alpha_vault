@@ -110,6 +110,10 @@ class Scheduler:
     def slot_weight(self, region: str) -> int:
         weights = self.e.c("simulation.slot_weights", {}) or {}
         try:
+            if str(region).upper() == "ALL" and "ALL" not in weights:
+                # A Region Agnostic simulation runs one child per region (USA, EUR, ASI, GLB) and takes the sum of
+                # their slots (Learn page "Region Agnostic Alpha", Quota Management).
+                return 3 + max(1, int(weights.get("GLB", 1)))
             return max(1, int(weights.get(str(region).upper(), 1)))
         except (TypeError, ValueError, AttributeError):
             return 1

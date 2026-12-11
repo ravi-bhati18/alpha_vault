@@ -141,3 +141,29 @@ def test_small_jobs(make_client, tmp_path):
     assert conn.execute("SELECT scope_json FROM operators").fetchone()[0] == '["REGULAR"]'
     assert conn.execute("SELECT data_category_id FROM diversity_snapshots").fetchone()[0] == "pv"
     assert conn.execute("SELECT COUNT(*) FROM extraction_runs WHERE status='done'").fetchone()[0] == 4
+
+
+def walk(make_client, alphas, workers, stop_after=None, cursor=None, cap=6):
+    server = FakeAlphaServer(alphas, offset_cap=cap, page_max=2)
+    client, _ = make_client([LOGIN_OK], routes={ALPHAS_KEY: server})
+    walker = AlphaWalker(client, page_size=2, window_cap=cap, workers=workers)
+    seen, last = [], cursor
+    for n, page in enumerate(walker.pages({}, cursor or initial_cursor(START, datetime(2024, 4, 12, tzinfo=TZ))), 1):
+        seen += [] if page.split else [a["id"] for a in page.items]
+        last = page.cursor
+        if stop_after is not None and n >= stop_after:
+            break
+    return seen, last, server.calls
+
+
+def test_windows_ahead_are_fetched_together_and_nothing_is_lost(make_client):
+    alphas = make_alphas(57, START, 4000)
+    everything = {a["id"] for a in alphas}      # an alpha on a window's edge may come twice: it is upserted
+    for workers in (1, 3):
+        seen, last, _ = walk(make_client, alphas, workers)
+        assert set(seen) == everything and last is None
+    # stopped in the middle (pages fetched ahead are thrown away) and started again from the saved cursor
+    first, cursor, _ = walk(make_client, alphas, 3, stop_after=9)
+    rest, last, _ = walk(make_client, alphas, 3, cursor=cursor)
+    assert set(first + rest) == everything and last is None
+

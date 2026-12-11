@@ -497,7 +497,44 @@ class DatafieldsJob(_Scoped):
                     (now, *where, r["universe"]))
         return filled
 
+    WHOLE_TRIES = 2      # datasets of one market that may fail to come whole before the market is only paged
+
+    def _whole_dataset(self, run: Run, task: FieldTask) -> list[dict[str, Any]] | None:
+        """A dataset of a market that did not come whole (region ALL answers a whole-market request with nothing),
+        asked for in one request instead of 50 fields at a time: the server allows 30 requests a minute, so the
+        number of requests is the time. None when the answer is not the whole dataset; after WHOLE_TRIES such
+        answers in a market its other datasets are not asked this way."""
+        misses = self.__dict__.setdefault("_whole_misses", Counter())
+        market = tuple(task.combo.key())
+        if not self._bulk_on() or task.field_type or task.field_count <= DATAFIELD_PAGE or misses[market] >= self.WHOLE_TRIES:
+            return None
+        try:
+            resp = self.ctx.client.get("/data-fields", {**task.combo.params(), "dataset.id": task.dataset_id},
+                                       headers=BULK_ACCEPT, timeout=BULK_TIMEOUT)
+            body = resp.json()
+        except RetryExhaustedError:
+            raise
+        except (ApiError, ValueError) as exc:
+            misses[market] += 1
+            logger.info("datafields %s %s in one request failed, paging it: %s", task.combo, task.dataset_id, exc)
+            return None
+        results = body if isinstance(body, list) else (body.get("results") if isinstance(body, dict) else None)
+        count = body.get("count") if isinstance(body, dict) else None
+        if (not isinstance(results, list) or len(results) <= DATAFIELD_PAGE
+                or len(results) != (count if isinstance(count, int) else task.field_count)):
+            misses[market] += 1
+            logger.info("datafields %s %s in one request gave %s rows (count %s), paging it", task.combo, task.dataset_id,
+                        len(results) if isinstance(results, list) else "no", count)
+            return None
+        raw_rel = self.archive_page(run, body, resp)
+        return [parsers.datafield_row(f, task.combo.columns(), f"{raw_rel}#{i}")
+                for i, f in enumerate(results) if isinstance(f, dict) and f.get("id")]
+
     def _page(self, run: Run, task: FieldTask, offset: int) -> tuple[list[dict[str, Any]] | None, int]:
+        if offset == 0:
+            whole = self._whole_dataset(run, task)
+            if whole is not None:
+                return whole, len(whole)
         try:
             resp = self.ctx.client.get("/data-fields", task.params(offset))
         except RetryExhaustedError:

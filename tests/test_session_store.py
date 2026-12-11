@@ -48,3 +48,23 @@ def test_nearly_expired_saved_session_not_used(make_client, tmp_path):
 def test_corrupt_session_file_ignored(tmp_path):
     (tmp_path / "s.json").write_text("{not json")
     assert SessionStore(tmp_path / "s.json").load() is None
+
+
+def test_a_stale_saved_session_is_reported_once_not_every_time_it_is_looked_at(make_client, tmp_path, caplog):
+    """An agent that waits for a login looks at the saved session every half minute. Measured in the public edition
+    (9-11 Dec 2026): 4,243 lines "Saved session has N s left, logging in fresh" in two days."""
+    import logging
+    store = SessionStore(tmp_path / "session.json")
+    path = tmp_path / "session.json"
+    path.write_text(json.dumps({"user_id": "U1", "expires_at_epoch": NOW + 100, "cookies": [{"name": "t", "value": "old"}]}))
+    client, _ = _client(make_client, [LOGIN_OK, OK], store)
+    auth = next(v for v in vars(client).values() if hasattr(v, "_restore"))
+    with caplog.at_level(logging.INFO, logger="vault.client.auth"):
+        assert [auth._restore() for _ in range(5)] == [False] * 5
+        said = [r for r in caplog.records if "logging in fresh" in r.getMessage()]
+        assert len(said) == 1
+        # another saved session (a login somewhere else that is old by now) is news again
+        path.write_text(json.dumps({"user_id": "U1", "expires_at_epoch": NOW + 50, "cookies": [{"name": "t", "value": "o2"}]}))
+        auth._restore()
+        auth._restore()
+        assert len([r for r in caplog.records if "logging in fresh" in r.getMessage()]) == 2

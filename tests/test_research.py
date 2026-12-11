@@ -224,3 +224,129 @@ def test_extract_json():
     assert extract_json('{"a": {"b": 2}} trailing') == {"a": {"b": 2}}
     with pytest.raises(Exception):
         extract_json("no json here")
+
+
+# -- refused expressions: the real reason, a second chance, and what was already simulated -------------------------
+
+BAD_PLAN = {
+    "dataset_view": PLAN["dataset_view"],
+    "hypotheses": [
+        {**{k: v for k, v in PLAN["hypotheses"][0].items() if k != "expressions"}, "expressions": [
+            {"expr": "negate(ts_backfill(good1, 120))", "why": "inverse", "neutralization": "", "decay": -1},
+            {"expr": "ts_rank(nonexistent_field, 5)", "why": "bad: unknown field", "neutralization": "", "decay": -1},
+            {"expr": "rank(close)", "why": "bad: not this dataset", "neutralization": "", "decay": -1}]},
+        {**{k: v for k, v in PLAN["hypotheses"][1].items() if k != "expressions"}, "expressions": [
+            {"expr": "ts_rank(vecf, 22)", "why": "bad: vector not reduced", "neutralization": "", "decay": -1}]},
+    ],
+}
+
+
+class RepairLLM(FakeLLM):
+    """Plans badly, repairs when told why, and closes every hypothesis at the review."""
+
+    def __init__(self, plan=BAD_PLAN, repair_fails=None):
+        super().__init__()
+        self.plan, self.repair_fails = plan, repair_fails
+
+    def ask_json(self, system, prompt, schema, model):
+        from vault.agent.research import REPAIR_SCHEMA
+        if schema is REPAIR_SCHEMA:
+            self.calls.append(("repair", model, prompt))
+            if self.repair_fails:
+                raise self.repair_fails
+            return LLMReply({"expressions": [
+                {"hypothesis": 2, "expr": "ts_zscore(ts_backfill(neg1, 120), 252)", "why": "the field of the hypothesis", "neutralization": "", "decay": -1},
+                {"hypothesis": 1, "expr": "ts_rank(ts_backfill(good1, 120), 22)", "why": "another construction", "neutralization": "", "decay": -1},
+                {"hypothesis": 9, "expr": "rank(ts_backfill(good1, 120))", "why": "no such hypothesis", "neutralization": "", "decay": -1},
+                {"hypothesis": 1, "expr": "rank(close)", "why": "still not this dataset", "neutralization": "", "decay": -1}]}, model, 5)
+        if schema is PLAN_SCHEMA:
+            self.calls.append(("plan", model, prompt))
+            return LLMReply(json.loads(json.dumps(self.plan)), model, 5)
+        if schema is REVIEW_SCHEMA:
+            self.calls.append(("review", model, prompt))
+            ids = re.findall(r"HYPOTHESIS hyp_id=(\d+):", prompt)
+            return LLMReply({"hypotheses": [{"hyp_id": int(i), "status": "refuted", "note": "nothing", "follow_ups": []} for i in ids],
+                             "lessons": [], "dataset_status": "exhausted", "summary": "nothing here"}, model, 5)
+        return super().ask_json(system, prompt, schema, model)
+
+
+def with_reverse(research_world):
+    conn = research_world[0]
+    with db.Transaction(conn):
+        db.upsert(conn, "operators", _stamp({"name": "reverse", "raw_json": "{}"}, NOW), ("name",))
+    return conn
+
+
+def test_refused_expressions_go_back_to_the_model_once_with_the_reason(research_world, clock):
+    conn = with_reverse(research_world)
+    llm = RepairLLM()
+    engine = make(research_world, clock, llm, deep_merge(RESEARCH, {"research": {"repair_rounds": 1}}))
+    engine.run(max_sims=300, stop_when_idle=True)
+    kinds = [c[0] for c in llm.calls]
+    assert kinds[:2] == ["plan", "repair"] and kinds.count("repair") == 1
+    prompt = llm.calls[1][2]
+    assert "1 | ts_rank(nonexistent_field, 5) |" in prompt and "2 | ts_rank(vecf, 22) |" in prompt   # number, expression, why
+    assert "Quality level vs peers" in prompt and "OPERATORS AVAILABLE" in prompt
+    by_hyp = {}
+    for title, expression in conn.execute("SELECT h.title, c.expression FROM agent_candidates c JOIN hypotheses h USING (hyp_id)"):
+        by_hyp.setdefault(title, set()).add(expression)
+    # negate() is BRAIN's reverse(): rewritten, not refused. The repairs joined their own hypotheses.
+    assert by_hyp == {"Quality level vs peers": {"reverse(ts_backfill(good1, 120))", "ts_rank(ts_backfill(good1, 120), 22)"},
+                      "Inverse signal": {"ts_zscore(ts_backfill(neg1, 120), 252)"}}
+    assert conn.execute("SELECT COUNT(*) FROM hypotheses WHERE note = 'no valid expression'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM agent_events WHERE message LIKE '%wrote replacements - 2 more%1 refused again%'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM llm_calls WHERE purpose = 'repair' AND ok = 1").fetchone()[0] == 1
+
+
+def test_without_the_setting_nothing_is_asked_twice(research_world, clock):
+    conn = with_reverse(research_world)
+    llm = RepairLLM()
+    make(research_world, clock, llm).run(max_sims=300, stop_when_idle=True)
+    assert "repair" not in [c[0] for c in llm.calls]                                   # research.repair_rounds: 0
+    assert dict(conn.execute("SELECT h.title, COUNT(c.cand_id) FROM hypotheses h LEFT JOIN agent_candidates c USING (hyp_id) "
+                             "GROUP BY 1")) == {"Quality level vs peers": 1, "Inverse signal": 0}
+
+
+def test_a_repair_that_fails_leaves_no_session_open(research_world, clock):
+    from vault.agent.llm import LLMError
+    conn = with_reverse(research_world)
+    only_bad = {"dataset_view": PLAN["dataset_view"], "hypotheses": [BAD_PLAN["hypotheses"][1]]}
+    llm = RepairLLM(plan=only_bad, repair_fails=LLMError("no provider answered"))
+    engine = make(research_world, clock, llm, deep_merge(RESEARCH, {"research": {"repair_rounds": 1}}))
+    loops = {"n": 0}
+
+    def sleep(seconds):
+        loops["n"] += 1
+        clock.sleep(seconds)
+        if loops["n"] >= 12:
+            engine.set_state("desired", "stop")
+
+    engine.sleep = sleep
+    engine.run()
+    assert [c[0] for c in llm.calls][:2] == ["plan", "repair"]
+    assert conn.execute("SELECT status, summary FROM research_sessions ORDER BY session_id LIMIT 1").fetchone()[:] == ("done", "nothing testable")
+    assert conn.execute("SELECT status, note FROM hypotheses ORDER BY hyp_id LIMIT 1").fetchone()[:] == ("refuted", "no valid expression")
+
+
+def test_the_plan_prompt_names_what_was_simulated_and_a_refusal_says_why(research_world, clock):
+    conn = research_world[0]
+    make(research_world, clock, FakeLLM()).run(max_sims=300, stop_when_idle=True)
+    again = deep_merge(RESEARCH, {"research": {"sessions_per_dataset_per_day": 2}})
+    llm = FakeLLM()
+    make(research_world, clock, llm, again).run(max_sims=20, stop_when_idle=True)
+    assert "EXPRESSIONS ALREADY SIMULATED" not in next(p for kind, _, p in llm.calls if kind == "plan")   # simulated_shown: 0
+
+    llm = FakeLLM()
+    engine = make(research_world, clock, llm, deep_merge(again, {"research": {"simulated_shown": 3, "sessions_per_dataset_per_day": 9}}))
+    engine.run(max_sims=20, stop_when_idle=True)
+    prompt = next(p for kind, _, p in llm.calls if kind == "plan")
+    block = prompt.split("EXPRESSIONS ALREADY SIMULATED")[1].split("\n\n")[0]
+    assert block.count("\n- ") == 3 and "-> sharpe " in block and "good1" in block + prompt
+
+    # what the engine said is what is reported (it used to read "already simulated" whatever the reason)
+    researcher, target = engine.researcher, engine.targets[0]
+    hyp_id = conn.execute("SELECT MIN(hyp_id) FROM hypotheses").fetchone()[0]
+    with db.Transaction(conn):
+        assert researcher._queue({"expr": "ts_backfill(turn1, 120)", "decay": -1}, target, "ds1", hyp_id, 1) == "already simulated"
+        long = "rank(" * 20 + "ts_backfill(dull1, 120)" + ")" * 20
+        assert "too many operators" in researcher._queue({"expr": long, "decay": -1}, target, "ds1", hyp_id, 1)

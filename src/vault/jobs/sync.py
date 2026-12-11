@@ -129,7 +129,9 @@ class SubmittedJob(Job):
 
     def execute(self, run: Run, cursor: dict[str, Any] | None) -> None:
         cfg = self.ctx.settings.alphas
-        walker = AlphaWalker(self.ctx.client, int(cfg.get("page_size", 100)), int(cfg.get("window_cap", 1000)))
+        # the pages of a window in parallel, as the alphas job does (the workers share the client's one throttle)
+        walker = AlphaWalker(self.ctx.client, int(cfg.get("page_size", 100)), int(cfg.get("window_cap", 1000)),
+                             workers=int(cfg.get("workers", 3)))
         start, end = history_window(str(cfg.get("history_start", "2024-01-01")))
         if cursor is None:
             cursor = {"pass": 0, **initial_cursor(start, end)}

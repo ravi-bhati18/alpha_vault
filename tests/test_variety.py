@@ -259,7 +259,9 @@ def test_every_rewrite_for_the_public_edition_still_matches():
     assert private["variety"]["enabled"] is False and private["lanes"]["style_plan"] == "all"       # mine stays as it is
     assert any(p.get("name") == "claude" for p in private["research"]["providers"])
     assert public["variety"]["enabled"] is True and public["lanes"]["style_plan"] == "progressive"
-    assert public["research"]["claude_cli"] is False and public["research"]["free_pacing"] is True
+    assert public["research"]["free_pacing"] is True
+    # not in the list a new installation starts with, but allowed: the Settings tab offers it ("Add Claude Code CLI")
+    assert public["research"]["claude_cli"] is True
     assert all(p.get("type") != "claude_cli" and p.get("name") != "claude" for p in public["research"]["providers"])
     assert public["research"]["providers"] and public["llm"]["provider"] == "providers"
     assert public["diversity"]["max_sims_per_field"] <= 5 and public["lanes"]["style_max_per_field"] <= 5

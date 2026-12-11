@@ -205,6 +205,7 @@ def test_dashboard_sync_buttons_and_spc_actions(tmp_path):
     sync = api.overview()["sync"]
     assert not sync["running"] and set(sync["kinds"]) == {"data", "alphas"} and sync["kinds"]["data"]["last"] is None
     assert "Log in first" in api.start_sync("data")["message"] and not api.start_sync("nope")["ok"]
+    assert "Log in first" in api.start_sync("all")["message"]                             # the Sync button at the top
     conn = api.conn()
     conn.execute("INSERT INTO sync_state(job, status, cursor_json, updated_at) VALUES ('datafields', 'running', ?, ?)",
                  (json.dumps({"progress": {"done": 3, "total": 9, "requests_left": 40, "seconds_left": 80}}), spc.now_iso()))
@@ -266,6 +267,7 @@ def test_a_test_run_goes_to_the_next_provider_when_gemini_does_not_answer(tmp_pa
 
     api = Api.__new__(Api)
     api.settings, api._gemini_model, api.spc_draft = S(), "gemini-x", {}
+    api._spc_running, api._spc_swept, api._cache = set(), False, {}
     keys = {"gemini": "k"}
     api._gemini_key = lambda: keys["gemini"]
     monkeypatch.setattr(spc, "run_gemini", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Gemini answered HTTP 429: quota exceeded")))
@@ -309,3 +311,17 @@ def test_a_test_run_goes_to_the_next_provider_when_gemini_does_not_answer(tmp_pa
     assert view["gemini"] is False and view["testers"] == ["claude"]
     api._spc_chain = lambda conn: LLMChain([])
     assert not api.spc_action({"action": "test", "prompt_id": 1})["ok"]
+
+    # an empty answer is a failed test with its reason, and the prompt goes back to where it was
+    _, row, _ = test_with([Provider("mute", "")])
+    assert row["status"] == "stable" and "Test failed" in row["note"] and "empty answer" in row["note"]
+
+    # a test that was running when the dashboard closed: the prompt is released when the tab opens, and can be tested
+    conn = api.conn()
+    conn.execute("UPDATE spc_prompts SET status = 'testing', note = NULL")
+    conn.close()
+    api._spc_swept = False
+    shown = api.spc_view()["prompts"][0]
+    assert shown["status"] == "draft" and "interrupted" in shown["note"]
+    answer, row, _ = test_with([Provider("claude", json.dumps(GOOD))])
+    assert answer["ok"] and row["status"] in ("tested", "stable") and not api._spc_running
