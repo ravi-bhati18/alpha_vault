@@ -31,6 +31,7 @@ from vault.agent.osmosis import OPEN as OSMOSIS_OPEN, lock_times, request_run as
 import re
 
 from vault.agent import aqp, directions, free_tier
+from vault.agent import widesearch
 from vault.agent.codemode import OPEN as CODE_OPEN, request_session as code_request
 from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, find_cli, key_hint,
                              url_slots, claude_cli_allowed, default_providers,
@@ -1334,7 +1335,10 @@ class Api:
                 if new is None:
                     return {"ok": False, "message": "Write the direction in a sentence (at least a few words)."}
                 if body.get("code"):
-                    code_request(conn, str(body["text"]), now, direction_id=new, target=body.get("target"))
+                    cfg = load_agent_config(conn, self.settings.root)       # a wide search, unless I chose free sessions
+                    code_request(conn, str(body["text"]), now, direction_id=new, target=body.get("target"),
+                                 wide=bool(get_path(cfg, "codemode.wide.default", True)),
+                                 ask_first=bool(get_path(cfg, "codemode.wide.ask_first", False)))
                     return {"ok": True, "message": "Direction saved, and a code-mode session on it is asked for."}
                 return {"ok": True, "message": "Direction saved. The next research plans and code-mode sessions follow it "
                                                "(an LLM provider is needed: the offline playbook cannot read a direction)."}
@@ -1355,6 +1359,9 @@ class Api:
             beat = self.heartbeat(conn)
             want = ("enabled", "max_steps", "max_sims", "sims_per_step", "max_llm_calls_per_day", "auto_sessions_per_day")
             settings = {key: get_path(cfg, f"codemode.{key}") for key in want}
+            settings["wide"] = {key: get_path(cfg, f"codemode.wide.{key}", default) for key, default in (
+                ("default", True), ("max_datasets", 10), ("min_fields", 200), ("max_expressions", 1000), ("max_per_field", 6),
+                ("share_of_slots", 0.6), ("max_sims_per_day", 2000), ("ask_first", False))}
             try:
                 sessions = [dict(r) for r in conn.execute("SELECT * FROM code_sessions ORDER BY session_id DESC LIMIT 12")]
             except sqlite3.OperationalError:
@@ -1368,9 +1375,28 @@ class Api:
                 for step in s["trace"]:
                     step["asked"] = [{"expr": a.get("expr"), "queued": bool(a.get("cand_id")), "refused": a.get("refused")}
                                      for a in json.loads(step.pop("sims_json") or "[]")]
+                wide = s.get("mode") == "wide"
                 s["results"] = [dict(r) for r in conn.execute(
                     "SELECT expression, status, sharpe, fitness, turnover, verdict, fails FROM agent_candidates "
-                    "WHERE code_session = ? ORDER BY cand_id", (s["session_id"],))]
+                    "WHERE code_session = ? " + ("AND status = 'done' ORDER BY sharpe DESC LIMIT 40" if wide else "ORDER BY cand_id"),
+                    (s["session_id"],))]
+                if wide:      # the plan in numbers, the datasets picked, and what is queued next
+                    plan = widesearch.stats(conn, s["session_id"])
+                    names = {r[0]: r[1] for r in conn.execute("SELECT dataset_id, name FROM datasets WHERE region = ? AND delay = ? "
+                                                             "AND universe = ?", (s["region"], s["delay"], s["universe"]))}
+                    by_id = {d["dataset_id"]: d for d in plan["datasets"]}
+                    plan["picked"] = [{"dataset_id": k, "name": names.get(k), "why": v, **{
+                        key: by_id.get(k, {}).get(key) for key in ("expressions", "fields", "left", "simulated", "signals", "best_sharpe")}}
+                                      for k, v in widesearch.picks_of(s).items()]
+                    plan["next"] = [dict(r) for r in conn.execute(
+                        "SELECT expression, belief, family, dataset_id, decay, neutralization FROM code_plan WHERE session_id = ? "
+                        "AND status = 'planned' ORDER BY rank IS NULL, rank, belief DESC, plan_id LIMIT 15", (s["session_id"],))]
+                    plan["refusals"] = [dict(r) for r in conn.execute(
+                        "SELECT refused AS reason, COUNT(*) AS n FROM code_plan WHERE session_id = ? AND status = 'refused' "
+                        "GROUP BY 1 ORDER BY 2 DESC LIMIT 6", (s["session_id"],))]
+                    plan["families"] = plan["families"][:30]
+                    s["wide"] = plan
+                s.pop("picks_json", None)
             tools = [dict(r) for r in conn.execute("SELECT name, doc, source, enabled, uses, session_id, updated_at FROM code_tools "
                                                    "ORDER BY enabled DESC, uses DESC, name")]
             targets = [f"{r[0]}|{r[1]}|{r[2]}" for r in conn.execute(
@@ -1399,15 +1425,46 @@ class Api:
                 did = int(body["direction_id"]) if str(body.get("direction_id") or "").isdigit() else None
                 goal = str(body.get("goal") or "").strip() or (directions.text_of(conn, did) or "")
                 clip = lambda key, lo, hi: max(lo, min(int(body[key]), hi)) if str(body.get(key) or "").isdigit() else None  # noqa: E731
-                new = code_request(conn, goal, now, direction_id=did, target=body.get("target"),
-                                   max_steps=clip("max_steps", 2, 40), max_sims=clip("max_sims", 0, 400))
+                kind = str(body.get("mode") or ("wide" if get_path(cfg, "codemode.wide.default", True) else "free"))
+                if kind == "wide":      # a wide search: its simulations are its plan, a thousand at most unless I set it lower
+                    most = max(10, int(get_path(cfg, "codemode.wide.max_expressions", 1000)))
+                    ask = bool(body["ask_first"]) if "ask_first" in body else bool(get_path(cfg, "codemode.wide.ask_first", False))
+                    new = code_request(conn, goal, now, direction_id=did, target=body.get("target"), wide=True, ask_first=ask,
+                                       max_steps=clip("max_steps", 2, 40), max_sims=clip("max_sims", 10, most))
+                else:
+                    new = code_request(conn, goal, now, direction_id=did, target=body.get("target"),
+                                       max_steps=clip("max_steps", 2, 40), max_sims=clip("max_sims", 0, 400))
                 if new is None:
                     return {"ok": False, "message": "Write the goal of the session in a sentence, or choose a direction."}
-                return {"ok": True, "message": f"Session {new} is asked for." + ("" if alive else " Start the agent to run it.")}
+                return {"ok": True, "message": f"{'Wide search' if kind == 'wide' else 'Session'} {new} is asked for."
+                                               + ("" if alive else " Start the agent to run it.")}
+            if action == "go":          # my go for a plan that waited for it
+                done = conn.execute("UPDATE code_sessions SET phase = 'run', updated_at = ? WHERE session_id = ? AND mode = 'wide' "
+                                    "AND phase = 'approve'", (now, int(body.get("session_id") or 0))).rowcount
+                return {"ok": bool(done), "message": "The plan goes to the queue: best belief first, spread over fields and datasets."
+                        if done else "That plan does not wait for a go."}
+            if action == "drop":        # I take a family or a dataset out of a plan
+                family, dataset = str(body.get("family") or ""), str(body.get("dataset") or "")
+                if not family and not dataset:
+                    return {"ok": False, "message": "Name a family or a dataset."}
+                open_ = conn.execute(f"SELECT 1 FROM code_sessions WHERE session_id = ? AND mode = 'wide' AND status IN "
+                                     f"({', '.join('?' for _ in CODE_OPEN)})", (int(body.get("session_id") or 0), *CODE_OPEN)).fetchone()
+                if open_ is None:
+                    return {"ok": False, "message": "That session is not open."}
+                gone = widesearch.drop_rows(conn, int(body["session_id"]), now, family, dataset)
+                return {"ok": True, "message": f"{gone} expressions that were not queued yet are out of the plan."}
             if action == "cancel":
                 done = conn.execute(f"UPDATE code_sessions SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND status IN "
                                     f"({', '.join('?' for _ in CODE_OPEN)})", (now, int(body.get("session_id") or 0), *CODE_OPEN)).rowcount
-                return {"ok": bool(done), "message": "Session cancelled. Its queued simulations still run." if done else "That session is not open."}
+                left = 0
+                if done:
+                    try:
+                        left = widesearch.drop_rows(conn, int(body.get("session_id") or 0), now)
+                    except sqlite3.OperationalError:
+                        left = 0
+                return {"ok": bool(done), "message": ("Session cancelled. Its queued simulations still run."
+                                                      + (f" {left} planned expressions are not queued any more." if left else ""))
+                        if done else "That session is not open."}
             if action == "tool":
                 name = str(body.get("name") or "")
                 if body.get("delete"):

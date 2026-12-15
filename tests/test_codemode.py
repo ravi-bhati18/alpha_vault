@@ -14,7 +14,8 @@ from vault.agent.llm import LLMReply
 from vault.agent.settings import deep_merge
 from vault.storage import db
 
-CODE = deep_merge(CONFIG, {"codemode": {"enabled": True, "call_timeout_seconds": 1e9, "step_gap_seconds": 0, "max_steps": 6},
+CODE = deep_merge(CONFIG, {"codemode": {"enabled": True, "call_timeout_seconds": 1e9, "step_gap_seconds": 0, "max_steps": 6,
+                                        "wide": {"default": False}},      # free sessions here; test_widesearch.py has the other kind
                            "lanes": {"enabled": False}})
 
 STEP1 = '''
@@ -43,11 +44,12 @@ class Coder:
     share_track_record = True
 
     def __init__(self, steps):
-        self.steps, self.prompts = list(steps), []
+        self.steps, self.prompts, self.systems = list(steps), [], []
 
     def ask_json(self, system, prompt, schema, model):
         assert schema is STEP_SCHEMA and "CODE MODE" in system
         self.prompts.append(prompt)
+        self.systems.append(system)
         code = self.steps[min(len(self.prompts), len(self.steps)) - 1]
         return LLMReply({"thought": f"step {len(self.prompts)}", "code": code, "done": False, "summary": ""}, model, 5, 900, 200)
 

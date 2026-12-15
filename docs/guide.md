@@ -30,7 +30,7 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 | --- | --- |
 | Overview | Today's simulations, the funnel, the data vault with **Sync data** and **Sync alphas**. (The **Sync** button at the top of every tab does both.) |
 | Research | Your research direction (what you want researched, in your own words), and where the agent works: region, delay, primary universe, testing universes, data categories. |
-| Research: Code mode | Sessions in which the model researches with small programs and builds its own tools; see `docs/codemode.md`. |
+| Research: Code mode | Sessions in which the model researches with small programs and builds its own tools. A wide search plans up to 1,000 expressions on 200+ fields of up to 10 datasets and queues them by belief and diversity; see `docs/codemode.md`. |
 | Research: First looks | First looks at data fields never simulated: coverage per data category, signals found, the AI team. |
 | Research: Idea library | The idea templates in use. |
 | Alphas | Opens on *Ready to submit*: alphas that passed everything the agent can check (correlation is checked when you press the button). The list at the top switches to every other stage: being screened, tests in your other universes, queued, failed. |
@@ -101,6 +101,14 @@ and what was already simulated, counts and compares, checks expressions and asks
 results before it writes the next step. Functions it finds useful it keeps as its own tools for later sessions.
 The programs run in a sandbox (no import, no file, no network, limits on steps and seconds), read research tables
 only, and their simulations count like any others. Both need an LLM provider. More in `docs/codemode.md`.
+
+A session you start is a **wide search** unless you choose "Free session". From one command or direction the
+model picks up to 10 datasets, takes 200 or more data fields in them and writes up to 1,000 expressions, each
+with its belief (1 to 5) that it shows a signal. The agent orders that plan, belief first and spread over fields,
+constructions and datasets before anything repeats, queues it a few at a time so other work keeps its share of
+the day, and moves what shows signals forward as results arrive. The model looks again at checkpoints, drops what
+is dead and refines what works. Tick **show me the plan first** to approve a plan before anything is simulated;
+you can drop a construction or a dataset from a plan at any time.
 
 ## LLM providers (optional)
 

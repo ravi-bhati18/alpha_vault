@@ -26,6 +26,7 @@ from vault.agent.platform_rules import SUPPORT_FIELDS
 from vault.agent.research import HELPER_FIELDS, Researcher, exclusion_reason, tidy_expression
 from vault.agent.sandbox import Sandbox, clean
 from vault.agent.team import beside
+from vault.agent import widesearch
 from vault.analysis.expr import parse
 from vault.storage.db import Transaction
 
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 OPEN = ("requested", "running", "waiting")
 TABLES = ("datasets", "datafields", "operators", "agent_candidates", "research_sessions", "hypotheses", "lessons",
-          "dataset_cards", "field_cards", "code_sessions", "code_steps", "code_tools", "research_directions")
+          "dataset_cards", "field_cards", "code_sessions", "code_steps", "code_tools", "code_plan", "research_directions")
 OWN_TABLES = ("alphas", "alpha_checks")      # my own alphas: only for providers I allowed to see them
 # Never readable from a program: identifiers of alphas on the platform and whole raw answers.
 HIDDEN = {"alpha_id", "self_corr_with", "region_json", "parent_id", "children_json", "raw_json", "raw_ref", "author",
@@ -74,6 +75,8 @@ Write joins with ON (NATURAL and USING are not available).
 runs after your program ends; its result is there in a later step.
 - sims() -> the simulations of this session with their results (status queued / running / done / failed).
 - note(text) -> write down a finding worth keeping.
+- dataset_info(dataset_id) -> one dataset in full: description, fields by type, sample fields, what this agent \
+already simulated on it.
 - keep_tool(name, doc) -> keep a function you defined at the top level: it is loaded into every later session. \
 Its default values must be constants, and it must stand on its own (it may call tools and built-ins).
 - finish(summary) -> end the session.
@@ -105,8 +108,11 @@ STEP_SCHEMA = {
 
 
 def request_session(conn: sqlite3.Connection, goal: str, now: str, *, direction_id: int | None = None,
-                    target: str | None = None, max_steps: int | None = None, max_sims: int | None = None) -> int | None:
-    """Ask for a session (the dashboard, or the agent itself). The agent starts it at its next step."""
+                    target: str | None = None, max_steps: int | None = None, max_sims: int | None = None,
+                    wide: bool = False, ask_first: bool = False) -> int | None:
+    """Ask for a session (the dashboard, or the agent itself). The agent starts it at its next step.
+    `wide` = a wide search (vault.agent.widesearch): the session plans a whole batch; `max_sims` is then the
+    largest plan, and with `ask_first` the plan waits for my go before it is queued."""
     goal = " ".join(str(goal or "").split())[:1500]
     if len(goal) < 8:
         return None
@@ -114,10 +120,14 @@ def request_session(conn: sqlite3.Connection, goal: str, now: str, *, direction_
     parts = str(target or "").split("|")
     if len(parts) == 3 and parts[1].lstrip("-").isdigit():
         region, delay, universe = parts[0], int(parts[1]), parts[2]
-    return conn.execute(
+    new = conn.execute(
         "INSERT INTO code_sessions(goal, direction_id, status, region, delay, universe, max_steps, max_sims, created_at, updated_at) "
         "VALUES (?, ?, 'requested', ?, ?, ?, ?, ?, ?, ?)",
         (goal, direction_id, region, delay, universe, max_steps, max_sims, now, now)).lastrowid
+    if wide:
+        conn.execute("UPDATE code_sessions SET mode = 'wide', phase = 'plan', ask_first = ? WHERE session_id = ?",
+                     (int(bool(ask_first)), new))
+    return new
 
 
 class CodeMode:
@@ -132,6 +142,7 @@ class CodeMode:
         self.fails: dict[int, int] = {}
         self.next_at = 0.0
         self.state = "idle"
+        self.wide = widesearch.Wide(self)         # sessions that plan a whole batch (vault.agent.widesearch)
 
     def c(self, key: str, default: Any) -> Any:
         return self.e.c(f"codemode.{key}", default)
@@ -162,13 +173,17 @@ class CodeMode:
         open_ = self.conn.execute(f"SELECT COUNT(*) FROM code_sessions WHERE status IN ({', '.join('?' for _ in OPEN)})",
                                   OPEN).fetchone()[0]
         return {"enabled": self.enabled(), "state": self.state, "open": open_, "llm_calls_today": self.calls_today(),
-                "llm_calls_cap": int(self.c("max_llm_calls_per_day", 60))}
+                "llm_calls_cap": int(self.c("max_llm_calls_per_day", 60)),
+                "wide": {str(sid): text for sid, text in list(self.wide.notes.items())[-6:]}}
 
     # -- the loop: never waits -----------------------------------------------------------------------
 
     def step(self) -> bool:
         if not self.enabled():
             return False
+        return self.wide.feed() | self._step()       # a running plan feeds the queue whatever the model is doing
+
+    def _step(self) -> bool:
         now = self.e.clock()
         if self.task is not None:
             task = self.task
@@ -199,6 +214,11 @@ class CodeMode:
             rows = self._auto()
         waiting = 0
         for row in rows:
+            if _mode(row) == "wide":             # its plan runs by itself; the model is asked at checkpoints
+                if self.wide.due(row):
+                    return row
+                waiting += 1
+                continue
             if row["status"] == "waiting":
                 left = self.conn.execute("SELECT COUNT(*) FROM agent_candidates WHERE code_session = ? AND status IN "
                                          "('queued', 'running')", (row["session_id"],)).fetchone()[0]
@@ -225,9 +245,9 @@ class CodeMode:
         goal = direction["text"] if direction else (
             f"Find a new alpha in {target.combo.region} that is different from what this agent already simulated: "
             "look for data fields nobody here has used, and for constructions that worked on similar data.")
-        with Transaction(self.conn):
+        with Transaction(self.conn):       # on my direction, a session the agent starts is what one I start is
             request_session(self.conn, goal, self.e.now_iso(), direction_id=direction["direction_id"] if direction else None,
-                            target=target.key)
+                            target=target.key, wide=bool(direction and self.c("wide.default", True)))
         return self.conn.execute("SELECT * FROM code_sessions WHERE status = 'requested' ORDER BY session_id").fetchall()
 
     def _problem(self, session_id: int, message: str, wait: float) -> None:
@@ -241,6 +261,11 @@ class CodeMode:
     def _close(self, session_id: int, status: str, summary: str | None = None, error: str | None = None) -> None:
         self.conn.execute("UPDATE code_sessions SET status = ?, summary = COALESCE(?, summary), error = ?, updated_at = ? "
                           "WHERE session_id = ?", (status, summary, error, self.e.now_iso(), session_id))
+        try:                                         # what a wide search had not queued yet is not queued any more
+            widesearch.drop_rows(self.conn, session_id, self.e.now_iso())
+        except sqlite3.OperationalError:
+            pass
+        self.wide.notes.pop(session_id, None)
         self.boxes.pop(session_id, None)
         self.fails.pop(session_id, None)
         self.e.event("info" if status == "done" else "warning",
@@ -263,7 +288,8 @@ class CodeMode:
             with Transaction(self.conn):
                 self._close(sid, "failed", error="the agent has no target to work in (Research tab: where the agent works)")
             return
-        max_steps = int(session["max_steps"] or self.c("max_steps", 12))
+        wide = _mode(session) == "wide"
+        max_steps = self.wide.budget(session)[1] if wide else int(session["max_steps"] or self.c("max_steps", 12))
         if session["steps"] >= max_steps:
             last = self.conn.execute("SELECT thought FROM code_steps WHERE session_id = ? ORDER BY n DESC LIMIT 1", (sid,)).fetchone()
             with Transaction(self.conn):
@@ -285,9 +311,11 @@ class CodeMode:
         ctx: dict[str, Any] = {"sims": [], "notes": [], "keep": [], "finish": None, "db": None, "deadline": 0.0}
         max_sims = int(session["max_sims"] or self.c("max_sims", 40))
         ctx["sims_left"] = max(0, min(max_sims - session["sims"], int(self.c("sims_per_step", 10)), self.e.quota_left()))
+        if wide:
+            ctx.update(self.wide.snapshot(session))
         box = self.boxes.get(sid)
         if box is None:
-            box = self.boxes[sid] = Sandbox(self.tools(sid, target, ctx, share), max_ops=int(self.c("max_ops", 400_000)),
+            box = self.boxes[sid] = Sandbox(self.tools(sid, target, ctx, share, wide), max_ops=int(self.c("max_ops", 400_000)),
                                             max_seconds=float(self.c("max_seconds", 20)), max_output=int(self.c("max_output", 6000)))
             box.ctx_holder = ctx                 # the tools of this box read each step's requests from this dict
             for row in self.conn.execute("SELECT name, source FROM code_tools WHERE enabled = 1 ORDER BY name").fetchall():
@@ -301,15 +329,16 @@ class CodeMode:
         prompt = self._prompt(session, target, box, ctx["sims_left"], max_steps)
         errors: list[tuple[str, str]] = []
         path = next((r[2] for r in self.conn.execute("PRAGMA database_list") if r[1] == "main"), "")
-        future = beside(self._work, chain, prompt, box, ctx, path, share, errors)
+        system = SYSTEM + (widesearch.SYSTEM if wide else "")
+        future = beside(self._work, chain, system, prompt, box, ctx, path, share, errors)
         self.task = {"future": future, "session_id": sid, "target": target, "ctx": ctx, "errors": errors, "box": box,
                      "started": now, "deadline": now + float(self.c("call_timeout_seconds", 900))}
         self.state = f"session {sid}: asking for step {session['steps'] + 1}"
 
-    def _work(self, chain: LLMChain, prompt: str, box: Sandbox, ctx: dict[str, Any], path: str, share: bool,
+    def _work(self, chain: LLMChain, system: str, prompt: str, box: Sandbox, ctx: dict[str, Any], path: str, share: bool,
               errors: list[tuple[str, str]]) -> tuple[Any, Any]:
         """On a thread of its own: the model writes the step, the sandbox runs it against a read-only connection."""
-        reply = chain.ask_json(SYSTEM, prompt, STEP_SCHEMA, "plan",
+        reply = chain.ask_json(system, prompt, STEP_SCHEMA, "plan",
                                on_error=lambda name, message: errors.append((name, message)))
         code = str((reply.data or {}).get("code") or "")
         if not code.strip():
@@ -371,7 +400,8 @@ class CodeMode:
                 expr = re.sub(rf"\b{wrong}\(", f"{right}(", expr)
         return expr
 
-    def tools(self, sid: int, target: "Target", ctx: dict[str, Any], share: bool) -> dict[str, Callable[..., Any]]:
+    def tools(self, sid: int, target: "Target", ctx: dict[str, Any], share: bool,
+              wide: bool = False) -> dict[str, Callable[..., Any]]:
         co = target.combo
         market = (co.region, co.delay, co.universe)
         holder = ctx
@@ -390,7 +420,7 @@ class CodeMode:
                 if size > 2_000_000:
                     raise ValueError("the result is too large: select fewer columns, or use substr()")
                 out.append(dict(zip(names, r)))
-                if len(out) >= max(1, min(int(limit), 500)):
+                if len(out) >= max(1, min(int(limit), 500)):      # a wide search reads the fields of a whole dataset
                     break
             return out
 
@@ -496,9 +526,11 @@ class CodeMode:
         def finish(summary: str = "") -> None:
             holder["finish"] = str(summary)[:1500] or "finished"
 
-        return {"target": target_, "datasets": datasets, "fields": fields, "operators": operators, "results": results,
-                "sims": sims, "my_alphas": my_alphas, "sql": sql, "tables": tables, "check": check, "simulate": simulate,
-                "note": note, "keep_tool": keep_tool, "finish": finish}
+        own = {"target": target_, "datasets": datasets, "fields": fields, "operators": operators, "results": results,
+               "sims": sims, "my_alphas": my_alphas, "sql": sql, "tables": tables, "check": check, "simulate": simulate,
+               "note": note, "keep_tool": keep_tool, "finish": finish}
+        own.update(self.wide.tools(sid, target, holder, db, rows, wide))      # a wide search plans instead of simulating
+        return own
 
     # -- the prompt ----------------------------------------------------------------------------------
 
@@ -509,9 +541,13 @@ class CodeMode:
         direction = directions.text_of(self.conn, session["direction_id"])
         if direction and direction != session["goal"]:
             lines += [f"THE USER'S RESEARCH DIRECTION (it comes first): {direction}"]
-        lines += [f"TARGET: region {co.region}, delay {co.delay}, universe {co.universe}.",
-                  f"BUDGET: step {session['steps'] + 1} of {max_steps}; this step may ask for {sims_left} simulations; "
-                  f"{max(0, int(session['max_sims'] or self.c('max_sims', 40)) - session['sims'])} left in the session."]
+        lines += [f"TARGET: region {co.region}, delay {co.delay}, universe {co.universe}."]
+        wide = _mode(session) == "wide"
+        if wide:
+            lines += self.wide.prompt_lines(session, box.ctx_holder)
+        else:
+            lines += [f"BUDGET: step {session['steps'] + 1} of {max_steps}; this step may ask for {sims_left} simulations; "
+                      f"{max(0, int(session['max_sims'] or self.c('max_sims', 40)) - session['sims'])} left in the session."]
         kept = [f"- {name}({', '.join(a.arg for a in fn.node.args.args)}): {fn.doc or ''}"[:200]
                 for name, fn in sorted(box.functions().items())]
         if kept:
@@ -535,12 +571,16 @@ class CodeMode:
         done = self.conn.execute(
             "SELECT expression, status, sharpe, fitness, turnover, fails FROM agent_candidates WHERE code_session = ? "
             "ORDER BY cand_id DESC LIMIT ?", (sid, 12 if compact else 30)).fetchall()
+        if wide:
+            done = self.conn.execute(
+                "SELECT expression, status, sharpe, fitness, turnover, fails FROM agent_candidates WHERE code_session = ? "
+                "AND status = 'done' ORDER BY sharpe DESC LIMIT ?", (sid, 12 if compact else 25)).fetchall()
         if done:
-            lines += ["", "SIMULATIONS OF THIS SESSION, newest first (expression | status | sharpe | fitness | turnover | failed checks); "
+            lines += ["", ("BEST RESULTS OF THE PLAN SO FAR" if wide else "SIMULATIONS OF THIS SESSION, newest first") + " (expression | status | sharpe | fitness | turnover | failed checks); "
                           "sims() gives all of them to your program"]
             lines += [f"{r['expression'][:110]} | {r['status']} | {r['sharpe']} | {r['fitness']} | {r['turnover']} | {r['fails'] or '-'}"
                       for r in done]
-        last = session["steps"] + 1 >= max_steps
+        last = session["steps"] + 1 >= max_steps and not wide
         lines += ["", f"Write step {session['steps'] + 1}."
                   + (" This is the LAST step: do not simulate; set done to true and write the summary." if last else "")]
         return "\n".join(lines)
@@ -569,7 +609,8 @@ class CodeMode:
         with Transaction(self.conn):
             self._log(reply, None)
             asked = []
-            for req in ctx["sims"]:
+            wide = _mode(session) == "wide"
+            for req in () if wide else ctx["sims"]:
                 cand_id, refused = self._queue(sid, task["target"], req)
                 asked.append({"expr": req["expr"], "cand_id": cand_id, "refused": refused})
             queued = sum(1 for a in asked if a["cand_id"])
@@ -591,10 +632,17 @@ class CodeMode:
                  (result.error or "")[:2000] or None if result else (None if data.get("done") else "the step had no program"),
                  json.dumps(asked), result.ops if result else 0, result.ms if result else 0, planner, self.e.now_iso()))
             ended = bool(data.get("done")) or ctx["finish"] is not None
-            status = "done" if ended and not queued else "waiting" if queued else "running"
+            status, stopped = ("done" if ended and not queued else "waiting" if queued else "running"), None
+            if wide:                                 # the plan: what was picked, planned, dropped, launched
+                status, said, stopped = self.wide.apply(session, ctx, ended)
+                self.conn.execute("UPDATE code_steps SET output = output || ? WHERE session_id = ? AND n = ?",
+                                  ("".join(f"{line}\n" for line in said), sid, n))
             self.conn.execute("UPDATE code_sessions SET steps = ?, sims = sims + ?, status = ?, planner = ?, findings_json = ?, "
                               "updated_at = ? WHERE session_id = ?",
-                              (n, queued, status, planner, json.dumps(findings[-30:]), self.e.now_iso(), sid))
+                              (n, queued, "running" if status == "failed" else status, planner, json.dumps(findings[-30:]),
+                               self.e.now_iso(), sid))
+            if status == "failed":
+                self._close(sid, "failed", error=stopped)
             if status == "done":
                 summary = ctx["finish"] or str(data.get("summary") or "") or str(data.get("thought") or "")
                 self._close(sid, "done", summary=clean(summary)[:1500])
@@ -615,7 +663,8 @@ class CodeMode:
              reply.duration_ms if reply else None, reply.input_tokens if reply else None,
              reply.output_tokens if reply else None, (error or "")[:300] or None, (reply.provider if reply else provider) or None))
 
-    def _queue(self, sid: int, target: "Target", req: dict[str, Any]) -> tuple[int | None, str | None]:
+    def _queue(self, sid: int, target: "Target", req: dict[str, Any],
+               priority: float | None = None) -> tuple[int | None, str | None]:
         problem = self.expression_error(req["expr"], target, self.conn)
         if problem:
             return None, problem
@@ -637,7 +686,8 @@ class CodeMode:
             settings, theme = self.e.platform.apply_theme(settings, dataset_id, co.region, co.delay, co.universe,
                                                           sorted(target.neutralizations))
         ok = self.e.enqueue(req["expr"], settings, stage="hypothesis", idea_id=None, target=target, dataset_id=dataset_id,
-                            round_=1, priority=85 + self.e.rng.random(), why=req.get("why") or None, theme=theme)
+                            round_=1, priority=85 + self.e.rng.random() if priority is None else priority,
+                            why=req.get("why") or None, theme=theme)
         if not ok:
             return None, self.e.last_refusal or "already simulated"
         cand_id = self.conn.execute("SELECT MAX(cand_id) FROM agent_candidates").fetchone()[0]
@@ -662,6 +712,14 @@ class CodeMode:
             "INSERT INTO code_tools(name, doc, source, session_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(name) DO UPDATE SET doc = excluded.doc, source = excluded.source, updated_at = excluded.updated_at",
             (name, clean(doc or fn.doc or "")[:300], clean(fn.source), sid, now, now))
+        return None
+
+
+def _mode(session: Any) -> str | None:
+    """A session's kind; a database from before the wide search has no such column."""
+    try:
+        return session["mode"]
+    except (IndexError, KeyError):
         return None
 
 

@@ -731,9 +731,14 @@ class Sandbox:
             if node.value is not None:
                 self.assign(node.target, self.eval(node.value, scope), scope)
         elif kind_ is ast.AugAssign:
-            load = ast.copy_location(self._as_load(node.target), node)
-            value = self.binop(node, type(node.op), self.eval(load, scope), self.eval(node.value, scope))
-            self.assign(node.target, value, scope)
+            if isinstance(node.target, ast.Subscript):      # d[f(x)] += 1: the item is worked out once, as in Python
+                box, key = self.eval(node.target.value, scope), self.index(node.target.slice, scope)
+                value = self.binop(node, type(node.op), self.item(node.target, box, key), self.eval(node.value, scope))
+                self.put(node.target, box, key, value)
+            else:
+                load = ast.copy_location(self._as_load(node.target), node)
+                value = self.binop(node, type(node.op), self.eval(load, scope), self.eval(node.value, scope))
+                self.assign(node.target, value, scope)
         elif kind_ is ast.If:
             self.block(node.body if self.eval(node.test, scope) else node.orelse, scope)
         elif kind_ is ast.For:
@@ -857,23 +862,33 @@ class Sandbox:
             for t, v in zip(target.elts, items):
                 self.assign(t, v, scope)
         elif isinstance(target, ast.Subscript):
-            box, key = self.own(target, self.eval(target.value, scope)), self.index(target.slice, scope)
-
-            def store() -> None:
-                if isinstance(box, dict):
-                    grows = self.key(key) not in box
-                    box[key] = value
-                    if grows:
-                        self.grow(box, 0)
-                elif isinstance(key, slice):
-                    part = list(self.items(value))
-                    self.grow(box, len(part))
-                    box[key] = part
-                else:
-                    box[key] = value
-            self.guarded(target, store)
+            self.put(target, self.eval(target.value, scope), self.index(target.slice, scope), value)
         else:
             raise self.fail(target, "only names and items can be assigned (no attributes)")
+
+    def item(self, node: ast.AST, box: Any, key: Any) -> Any:
+        """box[key], read."""
+        if not isinstance(box, (list, tuple, dict, str)):
+            raise self.fail(node, f"a {kind(box)} has no items")
+        return self.charge(self.guarded(node, lambda: box[self.key(key) if isinstance(box, dict) else key]))
+
+    def put(self, target: ast.AST, box: Any, key: Any, value: Any) -> None:
+        """box[key] = value."""
+        self.own(target, box)
+
+        def store() -> None:
+            if isinstance(box, dict):
+                grows = self.key(key) not in box
+                box[key] = value
+                if grows:
+                    self.grow(box, 0)
+            elif isinstance(key, slice):
+                part = list(self.items(value))
+                self.grow(box, len(part))
+                box[key] = part
+            else:
+                box[key] = value
+        self.guarded(target, store)
 
     def iterate(self, node: ast.expr, scope: Scope) -> list[Any]:
         value = self.eval(node, scope)
@@ -989,10 +1004,7 @@ class Sandbox:
         if kind_ is ast.Attribute:
             return self.attribute(node, self.eval(node.value, scope))
         if kind_ is ast.Subscript:
-            box, key = self.eval(node.value, scope), self.index(node.slice, scope)
-            if not isinstance(box, (list, tuple, dict, str)):
-                raise self.fail(node, f"a {kind(box)} has no items")
-            return self.charge(self.guarded(node, lambda: box[self.key(key) if isinstance(box, dict) else key]))
+            return self.item(node, self.eval(node.value, scope), self.index(node.slice, scope))
         if kind_ in (ast.List, ast.Tuple, ast.Set):
             items: list[Any] = []
             for elt in node.elts:

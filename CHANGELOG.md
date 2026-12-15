@@ -1,5 +1,29 @@
 # Changes
 
+## 0.6.0
+
+- **Wide search (Research > Code mode).** A code-mode session now plans a whole batch from one command or one
+  research direction. The model says what the command asks for, reads the datasets of the target and picks up to
+  10, takes 200 or more data fields in them, and writes up to 1,000 expressions: constructions ("families") times
+  fields, each with its belief from 1 to 5 that it shows a signal. That is a plan, not a queue. The agent orders it,
+  belief first and spread over fields, families and datasets before anything comes a second time, and feeds the
+  simulation queue from it a few at a time: 60% of the simulations while other work waits, every slot when nothing
+  else does, at most 2,000 a day.
+- **The plan learns as it runs.** After every 50 results what is left is ordered again: a family or a dataset that
+  shows signals moves forward, one that shows nothing moves back. After every 200 the model looks at the numbers,
+  drops what is dead, adds refinements of what works, and at the end writes the summary; its notes become lessons
+  for later research.
+- **You stay in control.** The tab shows the datasets with the reason for each, the families with their results,
+  and what is next in the plan. Drop a family or a dataset with one button. Tick "show me the plan first" and
+  nothing is simulated before you press Queue the plan. "Free session" (the step-by-step kind of 0.5.0) is still
+  there; `codemode.wide.default: false` makes it the default again.
+- Every simulation of a plan passes the ordinary gate and counts in the day's simulations. An expression that
+  hits a daily cap of the diversity settings is not lost: it waits for the next day.
+- New tool for every code-mode session: `dataset_info(dataset_id)`, one dataset in full.
+- Fixed in the sandbox: `counts[f(x)] += 1` called `f` twice. An item changed in place is now worked out once.
+- All limits are settings (`codemode.wide`, the main ones on the Settings tab). See `docs/codemode.md`.
+- Restart the dashboard and the agent once after updating: the plan has a new table.
+
 ## 0.5.0
 
 - **Code mode (Research > Code mode).** A new way for the agent to research: the model works in steps, and each

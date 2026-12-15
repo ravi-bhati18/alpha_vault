@@ -652,6 +652,24 @@ codemode:
   sql_rows: 300                  # rows one query of a program may return
   max_tools: 40                  # functions the model may keep
   notes_as_lessons: true         # a finished session's notes are read by later research plans
+  # Wide search (vault.agent.widesearch): a session that plans a whole batch. The model picks datasets, takes many
+  # fields and writes many expressions; the engine orders the plan (the model's belief first, spread over fields,
+  # families and datasets), feeds the queue from it and moves what shows signals forward.
+  wide:
+    default: true                # a command or a direction I give becomes a wide search; false = a free session
+    max_datasets: 10
+    min_fields: 200              # the plan is launched with fewer only when the model says why
+    max_expressions: 1000        # one expression = one simulation
+    max_per_field: 6
+    plan_steps: 6                # programs the model may write to build the plan ...
+    review_steps: 4              # ... and to read results, drop, refine and sum up
+    review_every: 200            # results between two looks of the model
+    reorder_every: 50            # results between two orderings of what is not queued yet
+    queue_ahead: 30              # expressions of a plan in the queue at a time
+    share_of_slots: 0.6          # of the simulations while other work waits; all of them when nothing else waits
+    max_sims_per_day: 2000       # all wide searches together; the rest of a plan goes on the next day
+    priority: 82                 # in the queue: above planned research (80), below refinement and robustness tests (90)
+    ask_first: false             # true = a plan waits on the Code mode tab for my go
 
 # AQP lab (docs/aqp.md): suggests which of my alphas to tag for the Alpha Quality Project competition and
 # writes their descriptions. It reads this vault only; tagging and pasting stay manual steps on the platform.

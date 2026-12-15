@@ -294,3 +294,16 @@ def test_a_kept_tool_brings_its_own_source():
     assert box.functions()["maker"].source == kept
     r = box.run("def later(x):\n    return inner(x) + 1\nlater(1)")                    # and a program's own def is still its own
     assert r.value == 4 and box.functions()["later"].source == "def later(x):\n    return inner(x) + 1"
+
+
+def test_an_item_changed_in_place_is_worked_out_once():
+    """`seen[tool(x)] += 1` called the tool twice: once to read the item, once to store it."""
+    calls = []
+    box = Sandbox({"mark": lambda text: calls.append(text) or f"{text}{len(calls)}"})
+    r = box.run("seen = Counter()\nfor name in ['a', 'b']:\n    seen[mark(name)] += 1\nrows = [[1, 2], [3]]\n"
+                "def at(i):\n    mark('i')\n    return i\nrows[at(0)][at(1)] *= 5\nrows[at(1)] += [4]\n[sorted(seen.items()), rows]")
+    assert r.error is None and r.value == [[("a1", 1), ("b2", 1)], [[1, 10], [3, 4]]]
+    assert calls == ["a", "b", "i", "i", "i"]
+    r = box.run("text = 'abc'\ntext[0] += 'x'")
+    assert "cannot be changed by item" in r.error
+    assert "has no items" in box.run("n = 5\nn[0] += 1").error

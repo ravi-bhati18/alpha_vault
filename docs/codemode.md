@@ -74,6 +74,52 @@ and are tests now (`tests/test_sandbox.py`, `tests/test_codemode.py`). What rema
 between the steps of a program, so a single call that is slow in a way nobody has thought of would hold the agent
 until it returns. It could not reach anything outside the sandbox.
 
+## Wide search
+
+A session is a **wide search** unless you choose "Free session" on the tab (or set `codemode.wide.default: false`).
+A free session asks for a few simulations at a time. A wide search plans a whole batch from one command or one
+research direction:
+
+1. **It understands the command.** The model first says what the command asks for in terms it can build:
+   "low turnover" means slow data, long windows, decay.
+2. **It picks datasets, ten at most.** It reads the datasets of the target with several searches, opens the ones
+   that could fit (`dataset_info`: description, fields by type, sample fields, what the agent already simulated
+   there) and takes them with `pick_dataset(id, why)`. The engine refuses the eleventh.
+3. **It takes many fields, 200 or more.** It reads the fields of every picked dataset. A plan with fewer fields is
+   launched only when the model says why there are no more that fit; the reason is shown on the tab.
+4. **It writes the expressions, a thousand at most.** Several constructions ("families") times the fields, written
+   with loops. Every expression goes in with `plan(expression, belief, family, why)`: belief is 1 to 5, the model's
+   own estimate of how likely the expression shows a signal that fits the goal. One field can be in six
+   expressions at most, so a few fields cannot take the plan. Every expression is checked when it is planned
+   (syntax, operators, the field exists and is a signal, its dataset is picked).
+5. **The agent orders the plan and queues it.** Not the model, and not all at once:
+   - *Belief first.* An expression's place is its belief, a little higher for a field the agent never simulated
+     in this target.
+   - *Diversity before repeats.* Each time a field, a family or a dataset is taken, the next expression with the
+     same one moves back. So the head of the plan is the best belief of every field, family by family, dataset by
+     dataset, before anything comes a second time.
+   - *Evidence.* After every 50 results the rest of the plan is ordered again: a family or a dataset that shows
+     signals more often than the session's average moves forward, one that shows nothing moves back.
+   - *A few at a time.* Thirty expressions of a plan are in the simulation queue at once. While other work waits
+     there, a plan takes 60% of the simulations; when nothing else waits it takes every slot; all wide searches
+     together stay under 2,000 a day. What is left goes on the next day.
+6. **The model looks again.** After every 200 results it gets the numbers by family and by dataset and the best
+   results. It can `drop()` a family or a dataset that is dead, `plan()` refinements of what works, and note what
+   it learned. When the plan is through it writes the summary; its notes become lessons for later research.
+
+On the tab a wide search shows its datasets with the reason for each, its families with expressions, simulated,
+signals and best Sharpe, what is next in the plan, and what the queue is doing. You can **drop** a family or a
+dataset yourself. With **show me the plan first** nothing is simulated until you press **Queue the plan**.
+
+Every simulation of a plan passes the ordinary gate. Two things follow. An expression the gate refuses (the same
+idea was simulated before, the analyst knows it fails) is marked refused and costs nothing. An expression that
+hits a daily cap of the diversity gate (one dataset's share of the day, simulations per field per day) is not
+lost: it waits for the next day.
+
+Settings (`codemode.wide`): `max_datasets` 10, `min_fields` 200, `max_expressions` 1000, `max_per_field` 6,
+`share_of_slots` 0.6, `max_sims_per_day` 2000, `ask_first`, and for the pace `plan_steps` 6, `review_steps` 4,
+`review_every` 200, `reorder_every` 50, `queue_ahead` 30, `priority` 82. The main ones are on the Settings tab.
+
 ## Simulations and limits
 
 A simulation asked for by a program passes the same gate as every other one: syntax and operators, the analyst's
