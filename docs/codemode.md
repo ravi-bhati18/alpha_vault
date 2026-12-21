@@ -29,7 +29,7 @@ ordinary research session, where the model sees one prepared prompt and answers 
 | `sql(query, *params)`, `tables()` | one `SELECT` over the research tables |
 | `check(expression)` | why an expression cannot be simulated, or `""` |
 | `simulate(expression, decay, neutralization, why)` | asks for a simulation |
-| `sims()` | the session's simulations with their results |
+| `sims(limit=1000, best_first=False)` | the session's simulations with their results (all of them; best Sharpe first on request) |
 | `note(text)` | keeps a finding; a finished session's notes are read by later research plans |
 | `keep_tool(name, doc)` | keeps a function the program defined |
 | `finish(summary)` | ends the session |

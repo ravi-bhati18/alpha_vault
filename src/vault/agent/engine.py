@@ -42,6 +42,7 @@ from vault.agent.team import Team
 from vault.agent.codemode import CodeMode
 from vault.agent.variety import Variety
 from vault.agent import regions
+from vault.agent import programs as programs_mod
 from vault.agent.platform_rules import SUPPORT_FIELDS, Platform
 from vault.config import code_stamp
 from vault.agent.llm import build_chain, chain_signature
@@ -239,6 +240,11 @@ class Engine:
         self.diversity = Diversity(self)
         self.known_cores: set[str] = set()
         self._test_targets: dict[tuple[str, int, str], Target | None] = {}
+        self._overlay: tuple[float, str, programs_mod.Overlay] | None = None     # themes and competitions I follow
+        self._my_markets: list[tuple[str, int, str]] = []      # the targets I set myself, without what a program adds
+        self._under: dict[tuple[str, int, str], tuple[float, frozenset[str]]] = {}
+        self._under_warned: set[tuple[str, int, str]] = set()
+        self._programs_said: set[str] | None = None
         self.last_refusal: str | None = None     # why the last enqueue() said no
         self.quota = QuotaBook(self)             # the platform's own count of the daily limit; is "free" free?
         self.analyst = ErrorAnalyst(self)        # static checks and rules learned from failed simulations
@@ -458,6 +464,11 @@ class Engine:
                 usual = valid.get(("USA", 1, "TOP3000"))
                 rest = sorted(c for c in valid.values() if c.region != RA_REGION) or sorted(valid.values())
                 chosen = [usual or rest[0]]
+        self._my_markets = [(c.region, c.delay, c.universe) for c in chosen]
+        self._overlay = None                 # read again with the targets I have now
+        for key in self.overlay().targets:   # a theme or competition I follow: its markets, while it runs
+            if key in valid and valid[key] not in chosen:
+                chosen.append(valid[key])
         targets = []
         for combo in chosen:
             target = self._target(combo)
@@ -467,6 +478,66 @@ class Engine:
             targets.append(target)
         self._test_targets = {}
         return targets
+
+    # -- themes and competitions that run now (vault.agent.programs) ----------------------------
+
+    def overlay(self) -> programs_mod.Overlay:
+        """What the themes and competitions I follow add to the focus today. Read again every few minutes, and at
+        once when I switch one on or off; when a program's last day is over it is not in here any more."""
+        today = self.today()
+        key = json.dumps([today, self.c("programs.enabled", True), self.c("programs.follow", "ask"), self.c("programs.on", []),
+                          self.c("programs.off", []), self._my_markets], default=str)
+        kept = self._overlay
+        if kept is not None and kept[1] == key and self.clock() - kept[0] < float(self.c("programs.refresh_minutes", 10)) * 60:
+            return kept[2]
+        try:
+            found = programs_mod.overlay(self.conn, programs_mod.collect(self.conn, today), self.c, today, self._my_markets) \
+                if self.c("programs.enabled", True) else programs_mod.Overlay()
+        except Exception:                  # reading an announcement must never stop the agent
+            logger.exception("themes and competitions could not be read")
+            found = kept[2] if kept is not None else programs_mod.Overlay()
+        self._overlay = (self.clock(), key, found)
+        now = {p.key for p in found.programs}
+        if self._programs_said is not None and now != self._programs_said:
+            titles = {p.key: p for p in found.programs}
+            for k in sorted(now - self._programs_said):
+                self.event("info", f"following the {titles[k].kind} \"{titles[k].title}\" until {titles[k].end}: "
+                                   f"{programs_mod.describe(titles[k])}")
+            if self._programs_said - now:
+                self.event("info", f"{len(self._programs_said - now)} theme or competition is over or switched off: "
+                                   "the agent is back on the focus you set")
+        self._programs_said = now
+        return found
+
+    def under_only(self, region: str, delay: int, universe: str) -> bool:
+        """Only under-utilised fields in this market: my switch on the Research tab, or a theme I follow that asks
+        for them. A theme's rule waits until the vault has BRAIN's flags for the market (it could only stop the
+        agent); my own switch holds at once, and the agent says when the flags are missing."""
+        if bool(self.c("scope.underutilized_only", False)):
+            return True
+        return self.overlay().under_only(region, delay) and bool(self.under_fields(region, delay, universe))
+
+    def under_fields(self, region: str, delay: int, universe: str) -> frozenset[str]:
+        """Fields BRAIN marks Underutilized in a market (GET /data-fields), as the vault last downloaded them."""
+        key = (region, delay, universe)
+        kept = self._under.get(key)
+        if kept is None or self.clock() - kept[0] > 600:
+            try:
+                names = frozenset(r[0] for r in self.conn.execute(
+                    "SELECT field_id FROM datafields WHERE region = ? AND delay = ? AND universe = ? AND underutilized = 1", key))
+            except sqlite3.OperationalError:       # a database from before the flag
+                names = frozenset()
+            kept = self._under[key] = (self.clock(), names)
+            if not names and bool(self.c("scope.underutilized_only", False)) and key not in self._under_warned:
+                self._under_warned.add(key)
+                self.event("warning", f"under-utilised fields only is on, but the vault has no Underutilized flags for {region} "
+                                      f"delay {delay} {universe} yet: the agent downloads its data fields again in the "
+                                      "background (or run: vault sync datafields --full). Until then nothing is queued there.")
+        return kept[1]
+
+    def under_sql(self, co: Combo, alias: str = "") -> str:
+        """A WHERE piece for a field query in a market: nothing, or only the flagged fields."""
+        return f" AND {alias}underutilized = 1" if self.under_only(co.region, co.delay, co.universe) else ""
 
     def _target(self, combo: Combo) -> Target:
         settings = dict(self.c("simulation.default_settings", {}) or {})
@@ -618,6 +689,8 @@ class Engine:
         """The playbook's weight of a dataset, times what its alphas did on the region's gates here so far:
         data whose alphas with an edge keep failing Japan or the robust universe is drawn less, data that passes more."""
         weight = regions.dataset_weight(profile, dataset_id, category)
+        if weight and dataset_id and self.overlay().recommended(co.region, dataset_id):
+            weight *= float(self.c("programs.dataset_boost", 2.0))     # a theme I follow recommends it
         if not profile or weight == 0:
             return weight
         key, now = (co.region, co.delay, co.universe), self.clock()
@@ -690,9 +763,12 @@ class Engine:
         with Transaction(self.conn):
             for target in self.targets:
                 co = target.combo
+                only = ("AND EXISTS (SELECT 1 FROM datafields f WHERE f.dataset_id = datasets.dataset_id AND f.region = "
+                        "datasets.region AND f.delay = datasets.delay AND f.universe = datasets.universe AND f.underutilized = 1)"
+                        if self.under_only(co.region, co.delay, co.universe) else "")
                 rows = self.conn.execute(
                     "SELECT dataset_id, category_id, value_score, pyramid_multiplier FROM datasets WHERE region = ? "
-                    "AND delay = ? AND universe = ? AND field_count > 0", (co.region, co.delay, co.universe)).fetchall()
+                    f"AND delay = ? AND universe = ? AND field_count > 0 {only}", (co.region, co.delay, co.universe)).fetchall()
                 for dataset_id, category, value_score, pyramid in rows:
                     if dataset_id in skip_datasets or category in exclude or (include and category not in include):
                         continue
@@ -703,6 +779,8 @@ class Engine:
                     weight = (pyramid or 1.0) * (0.75 + 0.05 * (value_score or 3.0))
                     if (co.region, dataset_id) not in used:
                         weight *= 1.0 + novelty
+                    if self.overlay().recommended(co.region, dataset_id):
+                        weight *= float(self.c("programs.dataset_boost", 2.0))
                     self.arm_weight[arm] = weight
                     self.arm_target[arm] = target
 
@@ -810,13 +888,18 @@ class Engine:
         return json.dumps([self.c("scope.targets", "auto"), self.c("scope.auto_top_n", 4),
                            sorted(self.c("scope.include_categories", []) or []),
                            sorted(self.c("scope.exclude_categories", []) or []),
-                           sorted(str(n).upper() for n in (self.c("simulation.neutralizations", []) or []))],
+                           sorted(str(n).upper() for n in (self.c("simulation.neutralizations", []) or [])),
+                           bool(self.c("scope.underutilized_only", False)), self.overlay().signature()],
                           sort_keys=True, default=str)
 
     def apply_focus(self) -> None:
         """The focus changed while running: switch targets and drop queued work outside it."""
-        self._focus_sig = self._focus_signature()
         self.targets = self._resolve_targets()
+        self._focus_sig = self._focus_signature()
+        self._under.clear()
+        self._under_warned.clear()
+        if getattr(self, "lanes", None) is not None:
+            self.lanes._fields.clear()             # the field lists of the lanes were made for the old focus
         self._ensure_arms()
         self.cancel_other_neutralizations()
         include = set(self.c("scope.include_categories", []) or [])
@@ -825,17 +908,31 @@ class Engine:
         tested = {f"{t.combo.region}|{t.combo.delay}|{u}" for t in self.targets for u in t.tests}
         self.explorer.reset()
         scouted = keys | self.explorer.scout_keys()      # free first looks also run in sibling universes
+        try:              # a market I named for a code-mode session stays, also when it is outside the focus
+            keys |= {f"{r[0]}|{r[1]}|{r[2]}" for r in self.conn.execute(
+                "SELECT region, delay, universe FROM code_sessions WHERE status IN ('requested', 'running', 'waiting')")}
+        except sqlite3.OperationalError:
+            pass
         free_all = str(self.c("explorer.free_scope", "all")) != "focus"
         category = dict(self.conn.execute("SELECT DISTINCT dataset_id, category_id FROM datasets").fetchall())
 
         def wide(r: sqlite3.Row) -> bool:      # a free first look is not bound to the data categories in focus
             return r["stage"] == "explore" and bool(r["free"]) and free_all
 
+        def other_field(r: sqlite3.Row) -> bool:      # under-utilised fields only, and this one uses another
+            if r["stage"] == "universe" or not self.under_only(r["region"], r["delay"], r["universe"]):
+                return False
+            flagged = self.under_fields(r["region"], r["delay"], r["universe"])
+            names = [n for n in (r["fields"] or "").split(",") if n] if r["fields"] is not None \
+                else data_fields(parse(r["expression"]).fields)
+            return any(n not in SUPPORT_FIELDS and n not in flagged for n in names)
+
         # a test of a finished alpha in a testing universe stays whatever the data categories are now
         outside = [r["cand_id"] for r in self.conn.execute(
-            "SELECT cand_id, stage, region, delay, universe, dataset_id, free, json_extract(settings_json, '$.neutralization') AS neut "
+            "SELECT cand_id, stage, region, delay, universe, dataset_id, free, fields, expression, "
+            "json_extract(settings_json, '$.neutralization') AS neut "
             "FROM agent_candidates WHERE status = 'queued' AND stage != 'robust'").fetchall()
-            if f"{r['region']}|{r['delay']}|{r['universe']}" not in (
+            if other_field(r) or f"{r['region']}|{r['delay']}|{r['universe']}" not in (
                 tested if r["stage"] == "universe" else scouted if r["stage"] == "explore" else keys)
             or r["neut"] not in (self.allowed_neutralizations(r["region"]) or [r["neut"]])
             or (r["stage"] != "universe" and not wide(r) and ((include and category.get(r["dataset_id"]) not in include)
@@ -857,6 +954,7 @@ class Engine:
                                   (now, session_id))
             self.event("info", "research focus changed: targets " + (", ".join(str(t.combo) for t in self.targets) or "none")
                        + (f"; categories {', '.join(sorted(include))}" if include else "; all categories")
+                       + ("; under-utilised fields only" if self.c("scope.underutilized_only", False) else "")
                        + (f"; {len(outside)} queued simulations outside the focus cancelled" if outside else ""))
         self.universe_backfill()
 
@@ -1164,6 +1262,12 @@ class Engine:
             return False
         co = target.combo
         names = set(parsed.fields)
+        if stage not in ("robust", "universe") and not check and self.under_only(co.region, co.delay, co.universe):
+            flagged = self.under_fields(co.region, co.delay, co.universe)
+            other = sorted(n for n in names if n not in SUPPORT_FIELDS and n not in flagged)
+            if other:      # BRAIN's own rule for such an alpha: only under-utilised fields and the PV1 support fields
+                self.last_refusal = f"focus: {other[0]} is not an under-utilised field"
+                return False
         problem = self.platform.signatures.error(expression, set(target.groups) | SUPPORT_FIELDS)
         if problem:           # the platform would reject it ("Invalid number of inputs", wrong group input)
             self.last_refusal = f"signature: {problem}"
@@ -1328,7 +1432,7 @@ class Engine:
         rows = self.conn.execute(
             f"""SELECT f.field_id, f.type, f.category_id FROM datafields f
                 WHERE f.region = ? AND f.delay = ? AND f.universe = ? AND f.dataset_id = ? AND f.type IN ({marks})
-                  AND COALESCE(f.coverage, 0) >= ? {skip_used}
+                  AND COALESCE(f.coverage, 0) >= ? {skip_used}{self.under_sql(co, "f.")}
                   AND NOT EXISTS (SELECT 1 FROM agent_candidates c WHERE c.field_id = f.field_id
                                   AND c.region = f.region AND c.delay = f.delay AND c.stage = 'probe')
                 ORDER BY f.coverage DESC, f.field_id LIMIT ?""",
@@ -2095,7 +2199,8 @@ class Engine:
             "fixes": {"today": self._fixes["today"] if self._fixes else None, "not_fixed": dict(self.fix_notes)},
             "quality": self.quality.summary(), "flips": dict(self.flips),
             "team": self.extra(self.team.summary) or {"enabled": False, "error": "see logs/"},
-            "code": self.extra(self.codemode.summary) or {"enabled": False, "error": "see logs/"},
+            # not "code": that key is the code stamp above, which the dashboard compares to notice an old agent
+            "codemode": self.extra(self.codemode.summary) or {"enabled": False, "error": "see logs/"},
             "loop": {**self.loop_stats, "extra_errors": sum(self.extra_errors.values())}}))
 
     def notify(self, title: str, text: str) -> None:

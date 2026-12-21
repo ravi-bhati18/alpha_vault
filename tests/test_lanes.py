@@ -244,3 +244,33 @@ def test_confirmed_hypothesis_is_retested_on_sibling_fields(research_world, cloc
     assert all(r["hyp_id"] and r["parent_id"] and r["status"] in ("done", "failed") for r in rows)
     assert all(r["field_id"] not in ("gvkey_code", "mine_used") for r in rows)  # non-signals and my book stay out
     assert any("sibling fields" in r[0] for r in conn.execute("SELECT message FROM agent_events"))
+
+
+def test_one_press_puts_the_claude_cli_first_and_keeps_the_other_providers(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from conftest import test_settings
+    from vault.agent.settings import load_agent_config
+    from vault.dashboard import server
+    from vault.dashboard.server import Api
+
+    monkeypatch.setattr(server, "find_cli", lambda path="": None)          # no Claude program of this machine is looked for
+    (tmp_path / "config").mkdir()
+    # the public edition's list: free providers, the Claude Code CLI left out but allowed
+    (tmp_path / "config" / "agent.yaml").write_text(
+        "research:\n  providers:\n    - {name: gemini}\n    - {name: groq, max_calls_per_day: 50}\n", encoding="utf-8")
+    db.connect(tmp_path / "data" / "brain.db").close()
+    api = Api(replace(test_settings(), root=tmp_path))
+    conn = db.connect(tmp_path / "data" / "brain.db")
+    assert api.claude_offer(load_agent_config(conn, tmp_path)) == {"cli_found": False}
+    done = api.add_claude()
+    assert done["ok"] and "first provider" in done["message"] and "not found on this computer yet" in done["message"]
+    saved = api.providers_view()["providers"]
+    assert [p["name"] for p in saved] == ["claude", "gemini", "groq"] and saved[0]["type"] == "claude_cli"
+    assert saved[0]["share_track_record"] is True and saved[2]["max_calls_per_day"] == 50
+    assert api.claude_offer(load_agent_config(conn, tmp_path)) is None     # it is listed now: nothing more to offer
+    assert "already" in api.add_claude()["message"]
+    # switched off in the config file: neither offered nor added
+    (tmp_path / "config" / "agent.yaml").write_text("research:\n  claude_cli: false\n  providers:\n    - {name: gemini}\n", encoding="utf-8")
+    assert api.save_providers(None)["ok"]
+    assert api.claude_offer(load_agent_config(conn, tmp_path)) is None and not api.add_claude()["ok"]

@@ -1,5 +1,40 @@
 # Changes
 
+## 0.7.0
+
+- **The agent follows what runs on the platform now (Research tab).** It reads the theme announcements and the
+  list of your competitions that the platform sync already downloads: the name, the first and last day, the
+  region, delay and universe, whether under-utilised fields are required, and the recommended datasets. A running
+  one is followed: its markets are researched too, its field rule holds, its recommended datasets are drawn twice
+  as often, and the model is told about it. The day after its last day all of that is gone by itself. The new
+  card "Themes and competitions running now" lists them with their source; Stop following takes one out, and
+  one switch decides whether new ones are followed by themselves (on in this edition). The agent still never
+  submits and never enters a competition. See `docs/programs.md`.
+- **"Use under-utilised fields only" (Research tab > Research focus).** One switch; targets, data categories and
+  neutralizations stay as you set them. With it on the agent draws only fields BRAIN marks Underutilized and
+  queues an expression only when every data field in it is one (the grouping fields such as industry or country
+  are allowed beside them; price and volume fields are not). The flag is downloaded with the data fields; a
+  market without flags yet is downloaded again by the agent in the background. The free list now uses the same
+  flag, as BRAIN's announcement of 2026-12-09 says.
+- **Fixed: "the agent runs on older code" after every restart.** The notice compared the wrong value once a
+  code-mode session existed. It now shows only when the program really changed.
+- **Fixed in code mode.** A goal or direction that names a market ("EUR TOP800 delay 1") runs there, also outside
+  your focus, and stops with the reason when the vault has no data for it (it used to run in another region). An
+  `import` line no longer ends a step. `sims()` returns up to 1,000 results (it stopped at 200, so every review
+  saw the same number). Expressions are checked when they are planned, not only when queued; numbers such as
+  `1e-6` are written out. A planning step that broke gets one more try, and a search whose plan is simulated ends
+  instead of reviewing again.
+- **Fixed at sign-in.** A correct email and password could end in "sign-in failed" when a second request right
+  after it was refused: the session is now saved from the sign-in's own answer. A biometrics step that was left
+  waiting can be started over. A password with unusual characters no longer breaks the request. A robot check by
+  BRAIN (reCAPTCHA) is named as such, and the email you typed stays in the form.
+- **Claude Code CLI in one press.** When the CLI is not one of your providers, the Research tab and Settings >
+  LLM providers show "Use the Claude Code CLI": it becomes the first provider and the others stay as a fallback.
+  It uses your own Claude login, no API key.
+- Restart the dashboard and the agent once after updating (the data fields get a new column). The Underutilized
+  flags of the markets the agent works in are downloaded by the agent itself, one market at a time;
+  `vault sync datafields --full` downloads every market again.
+
 ## 0.6.0
 
 - **Wide search (Research > Code mode).** A code-mode session now plans a whole batch from one command or one

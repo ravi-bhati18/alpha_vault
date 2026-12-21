@@ -235,7 +235,8 @@ class Platform:
         if cached and self.e.clock() - cached[0] < float(self.c("quota.free_cache_minutes", 10)) * 60:
             return cached[1]
         fields = {r[0] for r in self.conn.execute(
-            "SELECT field_id FROM datafields WHERE region = ? AND delay = ? AND universe = ? AND alpha_count = 0 "
+            "SELECT field_id FROM datafields WHERE region = ? AND delay = ? AND universe = ? "
+            "AND (underutilized = 1 OR (underutilized IS NULL AND alpha_count = 0)) "
             f"AND {self.STATS_AT} >= ?", (region, delay, universe, self.free_since()))}
         self._free[key] = (self.e.clock(), fields)
         return fields
@@ -245,7 +246,8 @@ class Platform:
         to trust, how many of those are free, and the newest download."""
         since = self.free_since()
         row = self.conn.execute(
-            f"SELECT COUNT(*), SUM({self.STATS_AT} >= ?), SUM(alpha_count = 0 AND {self.STATS_AT} >= ?), "
+            f"SELECT COUNT(*), SUM({self.STATS_AT} >= ?), "
+            f"SUM((underutilized = 1 OR (underutilized IS NULL AND alpha_count = 0)) AND {self.STATS_AT} >= ?), "
             f"SUM(alpha_count = 0), MAX({self.STATS_AT}) FROM datafields WHERE region = ? AND delay = ? AND universe = ?",
             (since, since, region, delay, universe)).fetchone()
         fields, fresh = int(row[0] or 0), int(row[1] or 0)
@@ -253,7 +255,8 @@ class Platform:
                 "free": int(row[2] or 0), "unused_listed": int(row[3] or 0), "newest": row[4], "trusted_since": since}
 
     def is_free(self, fields: set[str], region: str, delay: int, universe: str) -> bool:
-        """Only Alphas = 0 fields (plus support fields): the platform does not count it."""
+        """Only under-utilised fields (plus the PV1 support fields): the platform does not count it (its announcement
+        of 2026-12-09). The flag is BRAIN's own; a row not downloaded since the flag exists goes by Alphas = 0."""
         if not self.free_enabled():
             return False
         data = {f for f in fields if f not in SUPPORT_FIELDS}

@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -39,6 +40,16 @@ def load_credentials(path: Path | None = None, env_file: Path | None = None) -> 
         'No credentials found. Create ~/.brain_credentials containing ["email","password"], '
         "or set BRAIN_EMAIL and BRAIN_PASSWORD in .env"
     )
+
+
+def basic_auth(email: str, password: str) -> tuple[Any, Any]:
+    """The pair as `requests` should send it. requests writes the Basic header in latin-1 and stops with an error
+    on a character outside it (a password with such a character could never sign in): that pair goes as UTF-8."""
+    try:
+        f"{email}:{password}".encode("latin-1")
+        return email, password
+    except UnicodeEncodeError:
+        return email.encode("utf-8"), password.encode("utf-8")
 
 
 def mask_email(text: str) -> str:

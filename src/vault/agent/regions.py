@@ -489,7 +489,7 @@ def fill_guide(engine: "Engine", target: "Target", profile: dict[str, Any], want
     conn: sqlite3.Connection = engine.conn
     rows = conn.execute(
         "SELECT field_id, type, dataset_id, coverage, description FROM datafields WHERE region = ? AND delay = ? AND universe = ? "
-        "AND type IN ('MATRIX', 'VECTOR') AND COALESCE(coverage, 0) >= ?",
+        "AND type IN ('MATRIX', 'VECTOR') AND COALESCE(coverage, 0) >= ?" + engine.under_sql(co),
         (co.region, co.delay, co.universe, float(profile.get("min_field_coverage", 0.65)))).fetchall()
     fields = {r["field_id"]: r for r in rows}
     by_dataset: dict[str, list[sqlite3.Row]] = {}

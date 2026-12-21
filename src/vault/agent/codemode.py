@@ -21,6 +21,8 @@ import sqlite3
 from typing import TYPE_CHECKING, Any, Callable
 
 from vault.agent import directions
+from vault.agent import programs
+from vault.agent.analyst import preflight
 from vault.agent.llm import LLMChain, LLMError, build_chain, chain_signature
 from vault.agent.platform_rules import SUPPORT_FIELDS
 from vault.agent.research import HELPER_FIELDS, Researcher, exclusion_reason, tidy_expression
@@ -73,7 +75,7 @@ Write joins with ON (NATURAL and USING are not available).
 - check(expression) -> "" when the expression can be simulated, else the reason it cannot.
 - simulate(expression, decay=None, neutralization=None, why="") -> "requested" or "refused: reason". The simulation \
 runs after your program ends; its result is there in a later step.
-- sims() -> the simulations of this session with their results (status queued / running / done / failed).
+- sims(limit=1000, best_first=False) -> the simulations of this session with their results (status queued / running / done / failed); all of them, in the order they were asked for, or the best Sharpe first.
 - note(text) -> write down a finding worth keeping.
 - dataset_info(dataset_id) -> one dataset in full: description, fields by type, sample fields, what this agent \
 already simulated on it.
@@ -120,6 +122,10 @@ def request_session(conn: sqlite3.Connection, goal: str, now: str, *, direction_
     parts = str(target or "").split("|")
     if len(parts) == 3 and parts[1].lstrip("-").isdigit():
         region, delay, universe = parts[0], int(parts[1]), parts[2]
+    else:                                   # no target chosen: the market the goal names ("in the EUR region, top 800")
+        named = directions.market_in(conn, goal)
+        if named:
+            region, delay, universe = named["region"], named["delay"], named["universe"]
     new = conn.execute(
         "INSERT INTO code_sessions(goal, direction_id, status, region, delay, universe, max_steps, max_sims, created_at, updated_at) "
         "VALUES (?, ?, 'requested', ?, ?, ?, ?, ?, ?, ?)",
@@ -272,21 +278,50 @@ class CodeMode:
                      f"code session {session_id} {status}: {(summary or error or '')[:240]}")
 
     def target_of(self, session: sqlite3.Row) -> "Target | None":
-        key = f"{session['region']}|{session['delay']}|{session['universe']}"
+        """Where a session works. The market I chose or named in its goal, also when it is outside the agent's
+        focus (I asked for it); with only a region named, that region's target of the focus, else its universe
+        with the most data in the vault; with nothing named, the agent's first target."""
+        region, delay, universe = session["region"], session["delay"], session["universe"]
+        if region and universe and delay is not None:
+            for t in self.e.targets:
+                if t.key == f"{region}|{delay}|{universe}":
+                    return t
+            named = self.e.test_target(region, int(delay), universe)
+            if named is not None:
+                return named
         for t in self.e.targets:
-            if t.key == key:
+            co = t.combo
+            if region in (None, co.region) and delay in (None, co.delay) and universe in (None, co.universe):
                 return t
-        for t in self.e.targets:                     # a session without a target, or one outside today's focus
-            if session["region"] in (None, t.combo.region):
-                return t
+        if region:
+            for row in self.conn.execute(
+                    "SELECT delay, universe FROM datafields WHERE region = ? AND (? IS NULL OR delay = ?) AND (? IS NULL OR universe = ?) "
+                    "GROUP BY 1, 2 ORDER BY (delay = 1) DESC, COUNT(*) DESC", (region, delay, delay, universe, universe)).fetchall():
+                named = self.e.test_target(region, int(row[0]), row[1])
+                if named is not None:
+                    return named
+            return None                              # a region I named with no data here: never another region instead
         return self.e.targets[0] if self.e.targets else None
 
     def _advance(self, session: sqlite3.Row) -> None:
         sid, now = session["session_id"], self.e.clock()
         target = self.target_of(session)
         if target is None:
+            named = " ".join(str(x) for x in (session["region"], None if session["delay"] is None else f"delay {session['delay']}",
+                                              session["universe"]) if x)
+            where = (f"no data fields of {named} are in the vault yet: sync them (vault sync datafields), "
+                     "or choose another target" if session["region"] else
+                     "the agent has no target to work in (Research tab: where the agent works)")
             with Transaction(self.conn):
-                self._close(sid, "failed", error="the agent has no target to work in (Research tab: where the agent works)")
+                self._close(sid, "failed", error=where)
+            return
+        co = target.combo
+        if not session["steps"] and self.conn.execute(
+                "SELECT 1 FROM datafields WHERE region = ? AND delay = ? AND universe = ? LIMIT 1",
+                (co.region, co.delay, co.universe)).fetchone() is None:
+            with Transaction(self.conn):
+                self._close(sid, "failed", error=f"no data fields of {co.region} delay {co.delay} {co.universe} are in the vault "
+                                                 "yet: sync them (vault sync datafields), or choose another target")
             return
         wide = _mode(session) == "wide"
         max_steps = self.wide.budget(session)[1] if wide else int(session["max_steps"] or self.c("max_steps", 12))
@@ -376,6 +411,7 @@ class CodeMode:
         if sum(parsed.operators.values()) > limit:
             return f"too many operators (at most {limit})"
         co, data = target.combo, 0
+        types: dict[str, str | None] = {}
         for name in parsed.fields:
             if name in target.groups:
                 continue
@@ -383,6 +419,7 @@ class CodeMode:
                              "AND universe = ?", (name, co.region, co.delay, co.universe)).fetchone()
             if row is None:
                 return f"unknown field {name} in {co.region} delay {co.delay} {co.universe}"
+            types[name] = row[0]
             if row[0] == "GROUP":
                 continue
             if name not in HELPER_FIELDS and exclusion_reason(name, row[1]):
@@ -390,7 +427,19 @@ class CodeMode:
             if row[0] == "VECTOR" and not re.search(rf"vec_\w+\(\s*{re.escape(name)}\b", expr):
                 return f"vector field {name} must be inside a vec_ operator"
             data += 1
-        return None if data else "the expression uses no data field"
+        if not data:
+            return "the expression uses no data field"
+        if self.e.under_only(co.region, co.delay, co.universe):
+            flagged = self.e.under_fields(co.region, co.delay, co.universe)
+            other = sorted(n for n in parsed.fields if n not in SUPPORT_FIELDS and n not in flagged)
+            if other:
+                return (f"{other[0]} is not an under-utilised field: here only under-utilised fields may be used "
+                        "(fields() lists them), with the grouping fields")
+        analyst = getattr(self.e, "analyst", None)
+        if analyst is not None and analyst.c("enabled", True):       # what the platform refuses for certain
+            return preflight(expr, set(parsed.fields), types.get, analyst.sigs, set(target.groups) | SUPPORT_FIELDS,
+                             analyst.regular_ops)
+        return None
 
     def tidy(self, expr: Any) -> str:
         expr = tidy_expression(str(expr or ""))[:2000]
@@ -411,7 +460,7 @@ class CodeMode:
                 raise RuntimeError("the database is not available to this program")
             return holder["db"]
 
-        def rows(query: str, args: tuple = (), limit: int = 500) -> list[dict[str, Any]]:
+        def rows(query: str, args: tuple = (), limit: int = 500, most: int = 500) -> list[dict[str, Any]]:
             cur = db().execute(query, args)
             names = [d[0] for d in cur.description or []]
             out, size = [], 0
@@ -420,7 +469,7 @@ class CodeMode:
                 if size > 2_000_000:
                     raise ValueError("the result is too large: select fewer columns, or use substr()")
                 out.append(dict(zip(names, r)))
-                if len(out) >= max(1, min(int(limit), 500)):      # a wide search reads the fields of a whole dataset
+                if len(out) >= max(1, min(int(limit), most)):     # a wide search reads the fields of a whole dataset
                     break
             return out
 
@@ -439,10 +488,13 @@ class CodeMode:
                         "AND (? = '' OR category_id LIKE ?) ORDER BY alpha_count LIMIT ?",
                         (*market, like(search), like(search), like(search), str(category or ""), like(category), int(limit)), limit)
 
+        only = self.e.under_sql(co)          # under-utilised fields only (my focus, or a theme I follow)
+
         def fields(search: str = "", dataset: str = "", type: str = "", limit: int = 40) -> list[dict[str, Any]]:  # noqa: A002
             return rows("SELECT field_id, dataset_id, type, coverage, user_count AS users, alpha_count AS alphas, "
-                        "substr(description, 1, 200) AS description FROM datafields WHERE region = ? AND delay = ? AND universe = ? "
-                        "AND (field_id LIKE ? OR description LIKE ?) AND (? = '' OR dataset_id = ?) AND (? = '' OR type = ?) "
+                        "underutilized, substr(description, 1, 200) AS description FROM datafields "
+                        "WHERE region = ? AND delay = ? AND universe = ? "
+                        f"AND (field_id LIKE ? OR description LIKE ?) AND (? = '' OR dataset_id = ?) AND (? = '' OR type = ?){only} "
                         "ORDER BY alpha_count LIMIT ?",
                         (*market, like(search), like(search), str(dataset or ""), str(dataset or ""), str(type or "").upper(),
                          str(type or "").upper(), int(limit)), limit)
@@ -469,9 +521,11 @@ class CodeMode:
                                "ORDER BY sharpe DESC LIMIT ?",
                                (co.region, co.delay, like(search), str(dataset or ""), str(dataset or ""), floor, int(limit)), limit))
 
-        def sims() -> list[dict[str, Any]]:
+        def sims(limit: int = 1000, best_first: bool = False) -> list[dict[str, Any]]:
+            # every simulation of the session: a wide search has up to a thousand, and its reviews must see them all
+            order = "COALESCE(sharpe, -1e9) DESC, cand_id" if best_first else "cand_id"
             return shaped(rows(f"SELECT {cols}, substr(error, 1, 160) AS error FROM agent_candidates WHERE code_session = ? "
-                               "ORDER BY cand_id", (sid,), 200))
+                               f"ORDER BY {order}", (sid,), limit, 1000))
 
         def my_alphas(search: str = "", status: str = "", limit: int = 40) -> list[dict[str, Any]]:
             if not share:
@@ -542,6 +596,11 @@ class CodeMode:
         if direction and direction != session["goal"]:
             lines += [f"THE USER'S RESEARCH DIRECTION (it comes first): {direction}"]
         lines += [f"TARGET: region {co.region}, delay {co.delay}, universe {co.universe}."]
+        if self.e.under_only(co.region, co.delay, co.universe):
+            lines += ["ONLY UNDER-UTILISED FIELDS HERE (the user's focus, or a theme that runs now): fields() lists only those, "
+                      "and an expression with any other data field is refused. The grouping fields (industry, sector ...) "
+                      "may be used with them."]
+        lines += [line for line in programs.prompt_lines(self.e.overlay(), co.region, co.delay) if line]
         wide = _mode(session) == "wide"
         if wide:
             lines += self.wide.prompt_lines(session, box.ctx_holder)
@@ -634,7 +693,7 @@ class CodeMode:
             ended = bool(data.get("done")) or ctx["finish"] is not None
             status, stopped = ("done" if ended and not queued else "waiting" if queued else "running"), None
             if wide:                                 # the plan: what was picked, planned, dropped, launched
-                status, said, stopped = self.wide.apply(session, ctx, ended)
+                status, said, stopped = self.wide.apply(session, ctx, ended, bool(result is not None and result.error))
                 self.conn.execute("UPDATE code_steps SET output = output || ? WHERE session_id = ? AND n = ?",
                                   ("".join(f"{line}\n" for line in said), sid, n))
             self.conn.execute("UPDATE code_sessions SET steps = ?, sims = sims + ?, status = ?, planner = ?, findings_json = ?, "

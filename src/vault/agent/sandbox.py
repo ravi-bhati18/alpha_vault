@@ -803,10 +803,42 @@ class Sandbox:
                 else:
                     raise self.fail(node, "del takes a name or an item")
         elif kind_ in (ast.Import, ast.ImportFrom):
-            raise self.fail(node, "there is no import here: math, stats, json, Counter and defaultdict are already there")
+            self.import_(node, scope)
         else:
             raise self.fail(node, f"{kind_.__name__} is not part of this language "
                                   "(no class, with, global, async, match: write plain functions and loops)")
+
+    def import_(self, node: ast.Import | ast.ImportFrom, scope: Scope) -> None:
+        """`import math`, `from collections import Counter`: models write these out of habit. Nothing is loaded:
+        the line gives the name to what is already here, and any other module is refused as before."""
+        here = {"math": self.builtins["math"], "json": self.builtins["json"], "stats": self.builtins["stats"],
+                "statistics": self.builtins["stats"],
+                "collections": Namespace("collections", {n: self.builtins[n] for n in ("Counter", "defaultdict")})}
+        no = "there is no import of {} here: math, stats, json, Counter and defaultdict are already there"
+
+        def give(name: str, value: Any) -> None:
+            if self.builtins.get(name) is value:
+                return                       # `import math`: the name is there already
+            if self.reserved(name):
+                raise self.fail(node, f"'{name}' is a tool or a built-in name: choose another name")
+            scope.vars[name] = value
+
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in here:
+                    raise self.fail(node, no.format(alias.name))
+                give(alias.asname or alias.name, here[alias.name])
+            return
+        module = node.module or ""
+        if module in ("typing", "__future__") and not node.level:
+            return                           # type hints are not read here
+        if module not in here or node.level:
+            raise self.fail(node, no.format(module or "that"))
+        members = here[module]._members
+        for alias in node.names:
+            if alias.name not in members:
+                raise self.fail(node, f"{module} has no {alias.name} here ({', '.join(sorted(members))})")
+            give(alias.asname or alias.name, members[alias.name])
 
     def block(self, body: list[ast.stmt], scope: Scope) -> None:
         for stmt in body:

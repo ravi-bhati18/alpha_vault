@@ -170,3 +170,85 @@ def test_the_script_of_the_page_parses():
     assert result.returncode == 0, result.stderr[-600:]
     # what the page's own buttons need: the Sync button at the top and its handler
     assert 'id="syncbtn"' in page and 'post("/api/sync",{kind:"all"})' in page
+
+
+def test_a_good_sign_in_is_saved_from_its_own_answer_without_a_second_request(tmp_path):
+    """The answer of POST /authentication carries the lifetime and the user: a second request could only fail
+    (BRAIN allows few authentication requests a minute) and report a good sign-in as failed."""
+    def handler(request):
+        if request.method == "POST":
+            adapter.set_cookie("jwt-token-value-123456789")
+            return (201, {"user": {"id": "U1"}, "token": {"expiry": 14400}}, {})
+        return (429, {}, {})                              # the status route is busy: it must not matter
+
+    login, adapter, path, _ = make(tmp_path)
+    adapter.handler = handler
+    result = login.password(EMAIL, PASSWORD)
+    assert result["ok"] and result["seconds_left"] == 14400 and result["user"] == "U1"
+    assert adapter.paths() == ["POST /authentication"]
+    assert json.loads(path.read_text(encoding="utf-8"))["user_id"] == "U1"
+
+
+def test_a_confirmation_that_fails_says_so_and_never_breaks_the_page(tmp_path):
+    import requests
+
+    def handler(request):
+        if request.method == "POST":
+            adapter.set_cookie("jwt-token-value-123456789")
+            return (201, {}, {})                          # an answer without the lifetime: the status route is asked
+        if state["how"] == "busy":
+            return (429, {}, {})
+        raise requests.ConnectionError("down")
+
+    state = {"how": "busy"}
+    login, adapter, path, wall = make(tmp_path)
+    adapter.handler = handler
+    busy = login.password(EMAIL, PASSWORD)
+    assert not busy["ok"] and "too many authentication requests" in busy["message"] and not path.exists()
+    state["how"], wall.t = "down", wall.t + 20
+    down = login.password(EMAIL, PASSWORD)
+    assert not down["ok"] and "could not be reached" in down["message"] and not path.exists()
+
+
+def test_a_waiting_biometric_sign_in_can_be_started_over(tmp_path):
+    def handler(request):
+        path = request.url.split(BASE)[1]
+        if request.method == "POST" and path == "/authentication":
+            if state["biometrics"]:
+                return (401, {}, {"WWW-Authenticate": "persona", "Location": "/authentication/persona?inquiry=inq_1"})
+            adapter.set_cookie("jwt-token-value-123456789")
+            return (201, {"user": {"id": "U1"}, "token": {"expiry": 14400}}, {})
+        return (401, {}, {})                              # the link expired: biometrics never completes
+
+    state = {"biometrics": True}
+    login, adapter, path, wall = make(tmp_path)
+    adapter.handler = handler
+    assert login.password(EMAIL, PASSWORD)["biometrics_url"]
+    stuck = login.biometrics()
+    assert not stuck["ok"] and "Start over" in stuck["message"] and login.state()["biometrics_url"]
+    assert login.reset()["message"].startswith("Start again") and login.state()["biometrics_url"] is None
+    # ... and a new sign-in drops a waiting one by itself
+    wall.t += 20
+    assert login.password(EMAIL, PASSWORD)["biometrics_url"]
+    state["biometrics"], wall.t = False, wall.t + 20
+    assert login.password(EMAIL, PASSWORD)["ok"] and login.state()["biometrics_url"] is None
+
+
+def test_a_recaptcha_answer_is_named_and_unusual_characters_reach_brain(tmp_path):
+    import base64
+
+    seen = []
+
+    def handler(request):
+        seen.append(base64.b64decode(request.headers["Authorization"].split()[1]))
+        return (401, {"recaptcha": "required"}, {})
+
+    login, adapter, _, wall = make(tmp_path)
+    adapter.handler = handler
+    result = login.password(EMAIL, "pässwörd")
+    assert not result["ok"] and "reCAPTCHA" in result["message"] and "paste the session cookie" in result["message"]
+    assert seen[-1] == f"{EMAIL}:pässwörd".encode("latin-1")            # as requests always sent it
+    wall.t += 20
+    result = login.password(EMAIL, "pass€word✓")                        # outside latin-1: this used to stop with an error
+    assert not result["ok"] and "reCAPTCHA" in result["message"]
+    assert seen[-1] == f"{EMAIL}:pass€word✓".encode("utf-8")

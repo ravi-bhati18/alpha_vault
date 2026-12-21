@@ -17,7 +17,7 @@ from requests.cookies import RequestsCookieJar
 
 from vault.client.session_store import SessionStore
 from vault.config import AuthSettings
-from vault.credentials import mask_email
+from vault.credentials import basic_auth, mask_email
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,7 @@ class Authenticator:
     def _login_request(self, allow_biometrics: bool) -> None:
         email, password = self._credentials_loader()
         logger.info("Logging in as %s%s", mask_email(email), "" if allow_biometrics else " (background re-login)")
-        resp = self._send("POST", "/authentication", auth=(email, password))
+        resp = self._send("POST", "/authentication", auth=basic_auth(email, password))
 
         if resp.status_code == 401 and resp.headers.get("WWW-Authenticate", "").lower() == "persona":
             if not allow_biometrics:

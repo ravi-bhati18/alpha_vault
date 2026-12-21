@@ -140,6 +140,7 @@ scope:                            # the research focus; the dashboard's Research
   skip_fields_i_used: true        # fields already in your own alphas correlate with them: skip
   exclude_datasets: []
   include_categories: []          # empty = all (model, analyst, fundamental, pv, option, news, ...)
+  underutilized_only: false       # true = only fields BRAIN marks Underutilized (plus the grouping fields); Research tab
   exclude_categories: []
   groups: [subindustry, industry, sector, market]
   country_group_regions: [GLB, EUR, ASI, AMR]   # regions where `country` is also a group
@@ -248,6 +249,13 @@ themes:                           # active themes come from the datasets sync; r
       neutralizations: [FAST, CROWDING]
       until: "2026-12-06"
       requirement: "GLB delay-1 alphas simulated with Fast or Crowding risk neutralization (2x; 3x for single-dataset alphas using a field not yet used in alphas)"
+
+programs:                         # themes and competitions that run NOW, read by the agent itself from the announcements
+  enabled: true                   # and GET /competitions (docs/programs.md). A followed one adds its regions, its field
+  follow: auto                    # rule and its recommended datasets to the focus until its last day, then it is gone.
+                                  # ask = listed on the Research tab until I press Follow | auto = followed by themselves
+  dataset_boost: 2.0              # how much more often a dataset is drawn that a followed theme recommends
+  refresh_minutes: 10
 
 lanes:
   free_bonus: 5                   # style priority bonus for fields with 0 alphas (free to simulate)

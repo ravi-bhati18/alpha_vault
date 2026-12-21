@@ -27,10 +27,12 @@ import re
 import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from vault.agent import regions
 from vault.agent import directions
+from vault.agent import programs
 from vault.agent import playbook as pb
 from vault.agent.llm import LLMChain, LLMError, LLMReply
 from vault.agent.retrieval import Retriever
@@ -71,7 +73,19 @@ _VEC_OUTSIDE = re.compile(r"\b(vec_\w+)\(\s*ts_backfill\(\s*(\w+)\s*,\s*(\d+)\s*
 def tidy_expression(expr: str) -> str:
     """Whitespace, and the one slip models make often: vec_avg(ts_backfill(f, n)) instead of
     ts_backfill(vec_avg(f), n). Same meaning, valid order."""
-    return _VEC_OUTSIDE.sub(r"ts_backfill(\1(\2), \3)", " ".join(str(expr or "").split()))
+    return _VEC_OUTSIDE.sub(r"ts_backfill(\1(\2), \3)", _SCIENTIFIC.sub(_decimal, " ".join(str(expr or "").split())))
+
+
+_SCIENTIFIC = re.compile(r"(?<![\w.])(?:\d+\.?\d*|\.\d+)[eE][-+]?\d{1,2}(?![\w.])")
+
+
+def _decimal(match: "re.Match[str]") -> str:
+    """1e-4 -> 0.0001: the platform does not accept scientific notation, and models write it for small constants."""
+    try:
+        text = format(Decimal(match.group(0)), "f")
+    except ArithmeticError:
+        return match.group(0)
+    return text if len(text) <= 24 else match.group(0)
 
 
 def exclusion_reason(field_id: str, description: str | None) -> str | None:
@@ -89,7 +103,8 @@ def exclusion_reason(field_id: str, description: str | None) -> str | None:
 
 
 def shortlist_fields(conn: sqlite3.Connection, target: "Target", dataset_id: str, limit: int,
-                     scorer: Any = None, tried: Any = None, family_tries: int = 2, place: Any = None) -> list[dict[str, Any]]:
+                     scorer: Any = None, tried: Any = None, family_tries: int = 2, place: Any = None,
+                     only: str = "") -> list[dict[str, Any]]:
     """Usable fields of a dataset, at most two per name family. With a scorer (your field records,
     coverage, crowding, novelty, out-of-sample record of the category) the best scored come first;
     without one, the best covered.
@@ -100,11 +115,13 @@ def shortlist_fields(conn: sqlite3.Connection, target: "Target", dataset_id: str
     therefore sees other fields than the first.
 
     `place(field_id) -> 0..1` is this installation's own order among fields (variety.py): with it the cut to
-    `limit` keeps other fields than on another installation, where the list would otherwise be identical."""
+    `limit` keeps other fields than on another installation, where the list would otherwise be identical.
+
+    `only` is one more WHERE piece (the engine's under-utilised rule: " AND underutilized = 1")."""
     co = target.combo
     rows = conn.execute(
         "SELECT field_id, type, description, coverage, user_count, alpha_count FROM datafields "
-        "WHERE region = ? AND delay = ? AND universe = ? AND dataset_id = ? AND type IN ('MATRIX', 'VECTOR') "
+        f"WHERE region = ? AND delay = ? AND universe = ? AND dataset_id = ? AND type IN ('MATRIX', 'VECTOR'){only} "
         "ORDER BY COALESCE(coverage, 0) DESC, COALESCE(user_count, 0) DESC, field_id",
         (co.region, co.delay, co.universe, dataset_id)).fetchall()
     mine = {r[0] for r in conn.execute(
@@ -504,12 +521,13 @@ class Researcher:
         rotate = (lambda name: (ledger.touched(co.region, co.delay, name), ledger.hits(co.region, co.delay, name))) \
             if self.c("rotate_fields", False) else None
         variety = self.e.variety
+        only = self.e.under_sql(target.combo)
         fields = shortlist_fields(self.conn, target, pick["dataset_id"], int(self.c("fields_shown", 120)), self.scorer(pick),
                                   rotate, int(self.e.c("explorer.family_tries", 2)),
                                   place=(lambda field_id: variety.place("field", field_id)) if variety.on else None)
         if len(fields) < 2:
             with Transaction(self.conn):
-                if rotate is None or len(shortlist_fields(self.conn, target, pick["dataset_id"], 3)) < 2:
+                if rotate is None or len(shortlist_fields(self.conn, target, pick["dataset_id"], 3, only=only)) < 2:
                     self._card(pick["dataset_id"], skip=1, reason="no usable fields after filtering")
                 else:        # every field was tried without a signal: nothing left to study here for now
                     self._exhausted[(pick["dataset_id"], co.region)] = self.e.clock()
@@ -650,9 +668,12 @@ class Researcher:
         for target in self.e.targets:
             co = target.combo
             leads = leads_by_target.setdefault(target.key, self.e.explorer.lead_datasets(co.region, co.delay))
+            only = ("AND EXISTS (SELECT 1 FROM datafields f WHERE f.dataset_id = datasets.dataset_id AND f.region = "
+                    "datasets.region AND f.delay = datasets.delay AND f.universe = datasets.universe AND f.underutilized = 1)"
+                    if self.e.under_only(co.region, co.delay, co.universe) else "")
             for dataset_id, name, category, value_score, pyramid, field_count in self.conn.execute(
                     "SELECT dataset_id, name, category_id, value_score, pyramid_multiplier, field_count FROM datasets "
-                    "WHERE region = ? AND delay = ? AND universe = ? AND field_count > 0",
+                    f"WHERE region = ? AND delay = ? AND universe = ? AND field_count > 0 {only}",
                     (co.region, co.delay, co.universe)).fetchall():
                 prior, skip = cards.get(dataset_id, (None, 0))
                 n_sessions, last_at, last_id = history.get((dataset_id, co.region), (0, None, None))
@@ -874,6 +895,7 @@ class Researcher:
             f"{(ds[1] if ds and ds[1] else '')[:400 if compact else 900]}",
             f"Why this dataset was chosen: {pick['why']}",
             *directions.plan_lines(direction["text"] if direction else None),
+            *programs.prompt_lines(self.e.overlay(), target.combo.region, target.combo.delay),
             "",
             "FIELDS (id | type | coverage | users on platform | alphas on platform | description | fit). "
             "Fields marked * are already in your submitted alphas; prefer new ones. 'fit' ranks fields for a new, "

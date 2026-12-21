@@ -34,6 +34,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -249,6 +250,20 @@ class Scheduler:
             keys.append((region, int(delay), universe))
         return list(dict.fromkeys(keys))
 
+    def needs_flags(self, key: tuple[str, int, str]) -> bool:
+        """Only under-utilised fields are wanted in this market (my switch, or a theme I follow) and its data fields
+        were never downloaded since BRAIN sends the Underutilized flag. Once downloaded the answer is no for good,
+        also where BRAIN flags nothing (it says DEU and GBR are such regions)."""
+        e = self.e
+        if not (bool(e.c("scope.underutilized_only", False)) or e.overlay().under_only(key[0], key[1])):
+            return False
+        try:
+            row = e.conn.execute("SELECT COUNT(*), SUM(underutilized IS NOT NULL) FROM datafields WHERE region = ? AND delay = ? "
+                                 "AND universe = ?", key).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return bool(row[0]) and not int(row[1] or 0)
+
     def maybe_refresh_free_list(self) -> str | None:
         """Start a background download of one universe's data fields when its "Alphas = 0" numbers are too
         old to trust. Returns the universe it started for."""
@@ -278,7 +293,8 @@ class Scheduler:
         for key in self.refresh_keys():
             info = e.platform.free_list_info(*key)
             text = f"{key[0]}|{key[1]}|{key[2]}"
-            if not info["fields"] or info["fresh_share"] >= fresh_enough:
+            flags = self.needs_flags(key)
+            if not info["fields"] or (info["fresh_share"] >= fresh_enough and not flags):
                 continue
             if hours_since(state.get(text)) < float(e.c("quota.free_refresh_retry_hours", 6)):
                 continue
@@ -286,9 +302,11 @@ class Scheduler:
             e.set_state("free_refresh", json.dumps(state))
             self._spawn(key)
             self.refresh_note = f"{text} started {state[text]}"
-            e.event("info", f"free list: the Alphas = 0 numbers of {key[0]} delay {key[1]} {key[2]} are too old to trust "
-                            f"({info['fresh']:,} of {info['fields']:,} fields current); downloading its data fields again "
-                            "in the background (log: logs/free_refresh.log)")
+            e.event("info", (f"under-utilised fields: the vault has no Underutilized flags for {key[0]} delay {key[1]} {key[2]} yet"
+                             if flags else
+                             f"free list: the Alphas = 0 numbers of {key[0]} delay {key[1]} {key[2]} are too old to trust "
+                             f"({info['fresh']:,} of {info['fields']:,} fields current)")
+                    + "; downloading its data fields again in the background (log: logs/free_refresh.log)")
             return text
         return None
 

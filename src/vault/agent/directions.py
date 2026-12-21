@@ -4,11 +4,56 @@ session. With several active directions the sessions take turns, so each result 
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
 MAX_CHARS = 1200
 STATUSES = ("active", "paused", "done")
+# Words that mean one region. Only unmistakable ones: "global" and "us" are ordinary words too.
+REGION_WORDS = {"europe": "EUR", "european": "EUR", "china": "CHN", "chinese": "CHN", "asia": "ASI", "asian": "ASI",
+                "japan": "JPN", "japanese": "JPN", "korea": "KOR", "korean": "KOR", "taiwan": "TWN", "india": "IND",
+                "indian": "IND", "hong kong": "HKG", "america": "USA", "american": "USA"}
+
+
+def market_in(conn: sqlite3.Connection, text: str) -> dict[str, Any] | None:
+    """The market a direction names ("in the EUR region in top 800 universe, delay 1"): its region, and the universe
+    and delay when they are named too. Only values this account has (OPTIONS /simulations); None when no region
+    is named, so a direction without one stays the agent's choice."""
+    text = " ".join(str(text or "").split())
+    try:
+        rows = conn.execute("SELECT option, region, value FROM settings_options WHERE option IN ('region', 'universe', 'delay') "
+                            "AND instrument_type = 'EQUITY'").fetchall()
+    except sqlite3.OperationalError:
+        return None
+    regions = {r[2] for r in rows if r[0] == "region"} - {"ALL"}
+    found: list[tuple[int, str]] = []
+    for code in regions:
+        m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", text, re.IGNORECASE if len(code) > 2 else 0)
+        if m and (m.group(0).isupper() or re.search(rf"{re.escape(m.group(0))}\s+region|region\s+{re.escape(m.group(0))}",
+                                                    text, re.IGNORECASE)):
+            found.append((m.start(), code))          # "EUR", or "eur region": never the word inside a sentence
+    for word, code in REGION_WORDS.items():
+        m = re.search(rf"\b{word}\b", text, re.IGNORECASE)
+        if m and code in regions:
+            found.append((m.start(), code))
+    if re.search(r"(?<![A-Za-z0-9_.])(US|U\.S\.)(?![A-Za-z0-9_])", text) and "USA" in regions:
+        found.append((re.search(r"(?<![A-Za-z0-9_.])(US|U\.S\.)(?![A-Za-z0-9_])", text).start(), "USA"))
+    if not found:
+        return None
+    region = min(found)[1]
+    universe = None
+    for name in sorted({r[2] for r in rows if r[0] == "universe" and r[1] == region}, key=len, reverse=True):
+        loose = re.sub(r"(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", r"[\\s_-]*", re.escape(name))
+        if re.search(rf"(?<![A-Za-z0-9]){loose}(?![A-Za-z0-9])", text, re.IGNORECASE):
+            universe = name
+            break
+    delays = {int(r[2]) for r in rows if r[0] == "delay" and r[1] == region and str(r[2]).lstrip("-").isdigit()}
+    m = re.search(r"\bdelay[\s-]*([01])\b|\bd([01])\b", text, re.IGNORECASE)
+    delay = int(m.group(1) or m.group(2)) if m else None
+    if delay not in delays:
+        delay = None
+    return {"region": region, "delay": delay, "universe": universe}
 
 
 def add(conn: sqlite3.Connection, text: str, now: str) -> int | None:

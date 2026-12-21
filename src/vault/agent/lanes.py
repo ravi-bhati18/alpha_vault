@@ -200,7 +200,7 @@ class Lanes:
                 "SELECT f.field_id, f.type, f.dataset_id, f.description, f.coverage, f.alpha_count, d.category_id "
                 "FROM datafields f JOIN datasets d ON d.dataset_id = f.dataset_id AND d.region = f.region AND "
                 "d.delay = f.delay AND d.universe = f.universe WHERE f.region = ? AND f.delay = ? AND f.universe = ? "
-                "AND f.type IN ('MATRIX', 'VECTOR') AND COALESCE(f.coverage, 0) >= ?",
+                "AND f.type IN ('MATRIX', 'VECTOR') AND COALESCE(f.coverage, 0) >= ?" + self.e.under_sql(co, "f."),
                 (co.region, co.delay, co.universe, min_cov)):
             weight = self.e.dataset_weight(profile, co, dataset_id, category)
             first = regions.always_in_scope(profile, dataset_id)

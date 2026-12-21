@@ -383,6 +383,11 @@ class Wide:
         lines += [f"PLAN: {found['expressions']} expressions on {found['fields']} data fields. Not queued yet: {found['left']}; "
                   f"in the queue: {found['active']}; simulated: {found['simulated']} ({found['signals']} with a signal, best Sharpe "
                   f"{found['best_sharpe']}); refused by the queue's gate: {found['refused']}; dropped: {found['dropped']}."]
+        refused = self.conn.execute("SELECT refused, COUNT(*) FROM code_plan WHERE session_id = ? AND status = 'refused' "
+                                    "GROUP BY 1 ORDER BY 2 DESC LIMIT 6", (sid,)).fetchall()
+        if refused:
+            lines += ["REFUSED BY THE QUEUE'S GATE (expressions | reason): do not plan these again as they were"]
+            lines += [f"{n} | {str(reason or 'refused')[:160]}" for reason, n in refused]
         for title, name, table in (("BY FAMILY", "family", found["families"]), ("BY DATASET", "dataset_id", found["datasets"])):
             if found["simulated"] and table:
                 lines += [f"{title} (expressions | not queued yet | simulated | signals | best Sharpe | average Sharpe)"]
@@ -392,9 +397,9 @@ class Wide:
 
     # -- applying a step (the engine's thread, inside its transaction) ---------------------------------
 
-    def apply(self, session: Any, ctx: dict[str, Any], ended: bool) -> tuple[str, list[str], str | None]:
+    def apply(self, session: Any, ctx: dict[str, Any], ended: bool, broke: bool = False) -> tuple[str, list[str], str | None]:
         """Carry out what the program asked for. Returns the session's status, lines for the step's output, and
-        an error when the session cannot go on."""
+        an error when the session cannot go on. `broke` = the step's program stopped with an error."""
         sid, now, limits = session["session_id"], self.e.now_iso(), ctx["limits"]
         phase = session["phase"] or "plan"
         picked = picks_of(session)
@@ -434,12 +439,20 @@ class Wide:
                 self.e.event("info", f"code session {sid}: wide search planned, {found['expressions']} expressions on "
                                      f"{found['fields']} fields of {len(picked)} datasets"
                                      + (" (waits for your go)" if phase == "approve" else ""))
+            elif over and broke and not ended and session["steps"] + 2 < self.budget(session)[1]:
+                # the last planning step broke on an error before anything was planned: the model reads the error
+                # and plans in the next step (it comes out of the steps kept for reading results)
+                lines += ["[plan] this step stopped with an error and nothing is planned yet: one more planning step"]
             elif over:
                 status, error = "failed", "the planning steps ended and no expression was planned"
         elif ended or ctx["final"]:
             left = drop_rows(self.conn, sid, now)
             if left:
                 lines += [f"[plan] the session ends: {left} expressions that were not queued yet are dropped"]
+            status = "done"
+        elif not added and not found["left"] and not found["active"]:
+            # everything planned is simulated and this review planned nothing new: asking again would repeat it
+            lines += ["[plan] everything is simulated and nothing new was planned: the search is finished"]
             status = "done"
         else:
             status = "waiting"

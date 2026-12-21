@@ -294,7 +294,8 @@ class Explorer:
                 "d.category_id, d.value_score, d.pyramid_multiplier FROM datafields f JOIN datasets d ON d.dataset_id = "
                 "f.dataset_id AND d.region = f.region AND d.delay = f.delay AND d.universe = f.universe "
                 "WHERE f.region = ? AND f.delay = ? AND f.universe = ? AND f.type IN ('MATRIX', 'VECTOR') "
-                "AND COALESCE(f.coverage, 0) >= ?", (co.region, co.delay, co.universe, min_cov)).fetchall():
+                "AND COALESCE(f.coverage, 0) >= ?" + self.e.under_sql(co, "f."),
+                (co.region, co.delay, co.universe, min_cov)).fetchall():
             field_id, dataset_id, category = r["field_id"], r["dataset_id"], r["category_id"]
             if field_id in NOT_DATA or field_id in mine or dataset_id in skip or category in exclude:
                 continue

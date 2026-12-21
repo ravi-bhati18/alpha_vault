@@ -24,7 +24,7 @@ from vault import __version__
 from vault.client.guard import GuardedSession
 from vault.client.session_store import SessionStore
 from vault.config import Settings
-from vault.credentials import CredentialsError, load_credentials, mask_email
+from vault.credentials import CredentialsError, basic_auth, load_credentials, mask_email
 
 
 class DashboardLogin:
@@ -63,16 +63,33 @@ class DashboardLogin:
     def _send(self, session: Any, method: str, url: str, **kwargs: Any) -> requests.Response:
         return session.request(method, url, timeout=self.settings.timeout_seconds, allow_redirects=False, **kwargs)
 
-    def _finish(self, session: Any) -> dict[str, Any]:
-        """Confirm the session with GET /authentication and save it for the agent and the CLI."""
-        resp = self._send(session, "GET", f"{self.base}/authentication")
-        if resp.status_code != 200:
-            return {"ok": False, "message": "BRAIN did not accept the session (not signed in or expired)."}
+    @staticmethod
+    def _body(resp: requests.Response) -> dict[str, Any]:
         try:
             body = resp.json()
         except ValueError:
-            body = {}
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def _finish(self, session: Any, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Save the session for the agent and the CLI. `body` is the answer of the sign-in itself: it carries the
+        session's lifetime and the user, so no second request is made (BRAIN allows few authentication requests a
+        minute, and a second one that fails would report a good sign-in as failed). GET /authentication is asked
+        only when that answer does not say, and for a pasted cookie."""
+        body = body or {}
         expiry = float(((body.get("token") or {}).get("expiry")) or 0)
+        if expiry <= 0:
+            try:
+                resp = self._send(session, "GET", f"{self.base}/authentication")
+            except requests.RequestException as exc:
+                return {"ok": False, "message": f"Signed in, but BRAIN could not be reached to confirm it ({type(exc).__name__}). "
+                                                "Wait a moment and sign in once more."}
+            if resp.status_code == 429:
+                return {"ok": False, "message": "BRAIN says too many authentication requests. Wait a minute, then sign in once more."}
+            if resp.status_code != 200:
+                return {"ok": False, "message": f"BRAIN did not accept the session (HTTP {resp.status_code}: not signed in or expired)."}
+            body = self._body(resp)
+            expiry = float(((body.get("token") or {}).get("expiry")) or 0)
         user_id = str((body.get("user") or {}).get("id") or "") or None
         if expiry <= 60:
             return {"ok": False, "message": "That session is about to expire. Sign in again and retry."}
@@ -97,13 +114,14 @@ class DashboardLogin:
             self._last_attempt = self._wall()
             session = self._factory()
             try:
-                resp = self._send(session, "POST", f"{self.base}/authentication", auth=(email, password))
+                resp = self._send(session, "POST", f"{self.base}/authentication", auth=basic_auth(email, password))
             except requests.RequestException as exc:
                 return {"ok": False, "message": f"Could not reach BRAIN ({type(exc).__name__})."}
             finally:
                 password = ""       # nothing below needs it
+            self._pending = None    # a biometric sign-in that waited belongs to an earlier attempt
             if resp.status_code in (200, 201):
-                return self._finish(session)
+                return self._finish(session, self._body(resp))
             if resp.status_code == 401 and resp.headers.get("WWW-Authenticate", "").lower() == "persona":
                 location = urljoin(resp.url or f"{self.base}/authentication", resp.headers.get("Location", ""))
                 if urlsplit(location).netloc != urlsplit(self.base).netloc:
@@ -111,6 +129,10 @@ class DashboardLogin:
                 self._pending = (session, location)
                 return {"ok": True, "biometrics_url": location,
                         "message": "Biometric sign-in needed: open the link, finish it, then press \"I finished biometrics\"."}
+            if resp.status_code == 401 and "recaptcha" in self._body(resp):
+                return {"ok": False, "message": "BRAIN asks for a reCAPTCHA, which only its website can show. Sign in once on the "
+                                                "BRAIN website, then paste the session cookie here (second tab), or try "
+                                                "again later. Not retrying, to avoid an account lock."}
             if resp.status_code == 401:
                 return {"ok": False, "message": f"BRAIN rejected the login for {mask_email(email)}. Check the email and password. "
                                                 "Not retrying, to avoid an account lock."}
@@ -129,8 +151,15 @@ class DashboardLogin:
                 return {"ok": False, "message": f"Could not reach BRAIN ({type(exc).__name__})."}
             if resp.status_code != 201:
                 return {"ok": False, "biometrics_url": location,
-                        "message": f"Biometrics is not complete yet (HTTP {resp.status_code}). Finish it in the browser and press again."}
-            return self._finish(session)
+                        "message": f"Biometrics is not complete yet (HTTP {resp.status_code}). Finish it in the browser and press "
+                                   "again, or press Start over to sign in from the beginning."}
+            return self._finish(session, self._body(resp))
+
+    def reset(self) -> dict[str, Any]:
+        """Forget a biometric sign-in that waits (its link expired, or I want another account): back to the form."""
+        with self._lock:
+            self._pending = None
+            return {"ok": False, "message": "Start again with email and password."}
 
     def cookie(self, token: str | None) -> dict[str, Any]:
         with self._lock:

@@ -127,7 +127,9 @@ def test_a_neutralization_i_did_not_select_is_never_simulated(world, clock):  # 
     assert sent and set(sent) <= {"CROWDING", "MARKET"}
     assert conn.execute("SELECT status, error FROM agent_candidates WHERE expression = 'rank(dull1)'").fetchone()[:] == \
         ("cancelled", "neutralization not selected")
-    assert json.loads(conn.execute("SELECT value FROM agent_state WHERE key = 'heartbeat'").fetchone()[0])["code"]
+    beat = json.loads(conn.execute("SELECT value FROM agent_state WHERE key = 'heartbeat'").fetchone()[0])
+    assert isinstance(beat["code"], str) and beat["code"].isdigit()      # the code stamp, not another part's status
+    assert isinstance(beat["codemode"], dict)
 
 
 def test_dashboard_notices_an_agent_on_older_code(tmp_path):

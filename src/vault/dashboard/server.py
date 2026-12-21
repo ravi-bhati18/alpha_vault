@@ -31,6 +31,7 @@ from vault.agent.osmosis import OPEN as OSMOSIS_OPEN, lock_times, request_run as
 import re
 
 from vault.agent import aqp, directions, free_tier
+from vault.agent import programs
 from vault.agent import widesearch
 from vault.agent.codemode import OPEN as CODE_OPEN, request_session as code_request
 from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, find_cli, key_hint,
@@ -226,7 +227,7 @@ class Api:
                 "robust": self._robust_counts(conn),
                 "osmosis": self._osmosis_counts(conn),
                 # code on disk newer than what a process started with: its settings and fixes are not in effect there
-                "stale": {"agent": bool(beat["alive"]) and beat.get("code") != code_stamp(self.settings.root),
+                "stale": {"agent": bool(beat["alive"]) and str(beat.get("code")) != code_stamp(self.settings.root),
                           "dashboard": self.code != code_stamp(self.settings.root), "restarting": self._restarting},
             }
         finally:
@@ -631,6 +632,7 @@ class Api:
                 asked = None
             return {"sessions": sessions, "lessons": lessons, "datasets": cards, "calls": calls,
                     "last_error": dict(last_error) if last_error else None, "providers": self.providers(conn),
+                    "claude_offer": self.claude_offer(load_agent_config(conn, self.settings.root)),
                     "focus": self.focus_view(conn), "directions": asked}
         finally:
             conn.close()
@@ -708,6 +710,35 @@ class Api:
                    "providers": [{**p, "listed": p["preset"] in names, "ready": ready(p["preset"])} for p in free_tier.PROVIDERS]}
         return {"providers": rows, "presets": presets, "free": free, "catalog": catalog, "claude_models": CLAUDE_MODELS,
                 "env_file": str(self.env_file()), "overridden": overridden}
+
+    def claude_offer(self, cfg: dict[str, Any]) -> dict[str, Any] | None:
+        """The Claude Code CLI can be added and is not in the provider list: None otherwise."""
+        research = get_path(cfg, "research", {}) or {}
+        if not claude_cli_allowed(research):
+            return None
+        if any(isinstance(p, dict) and (p.get("type") == "claude_cli" or (not p.get("type") and p.get("name") == "claude"))
+               for p in default_providers(research)):
+            return None
+        return {"cli_found": bool(find_cli(str(get_path(cfg, "research.cli_path", "") or "")))}
+
+    def add_claude(self) -> dict[str, Any]:
+        """One press: the Claude Code CLI becomes the first provider, and the list is saved."""
+        view = self.providers_view()
+        if any(p["type"] == "claude_cli" for p in view["providers"]):
+            return {"ok": True, "message": "The Claude Code CLI is in the provider list already (Settings: LLM providers)."}
+        if not any(p["name"] == "claude" for p in view["presets"]):
+            return {"ok": False, "message": "The Claude Code CLI is switched off in config/agent.yaml (research.claude_cli: false)."}
+        found = bool(next(p for p in view["presets"] if p["name"] == "claude").get("cli_found"))
+        first = {"name": "claude", "type": "claude_cli", "enabled": True, "share_track_record": True}
+        saved = self.save_providers([first, *view["providers"]])
+        if not saved.get("ok"):
+            return saved
+        return {"ok": True, "message": "The Claude Code CLI is now the first provider: it answers before the others. "
+                + ("It uses your own Claude login; press Test on its row (Settings: LLM providers) to check it. "
+                   if found else
+                   "The program was not found on this computer yet: install Claude Code, sign in once with "
+                   "`claude auth login`, then press Test on its row. Until then the next provider answers. ")
+                + "A running agent switches within a few seconds."}
 
     def save_providers(self, items: list[dict[str, Any]] | None) -> dict[str, Any]:
         conn = self.conn()
@@ -922,7 +953,38 @@ class Api:
             "SELECT category_id, MAX(category_name), COUNT(DISTINCT dataset_id) FROM datasets WHERE category_id IS NOT NULL "
             "GROUP BY 1 ORDER BY 3 DESC")]
         beat = self.heartbeat(conn)
+        # the markets I set myself (a list, or my most-used ones): for the under-utilised counts and the programs
+        chosen = get_path(cfg, "scope.targets", "auto")
+        valid_keys = {(c.region, c.delay, c.universe) for c in valid}
+        if isinstance(chosen, list):
+            markets = [(str(t.get("region")), int(t.get("delay", 1)), str(t.get("universe"))) for t in chosen]
+        else:
+            markets = [k for k, _ in sorted(mine.items(), key=lambda kv: -kv[1]) if k in valid_keys][:int(get_path(cfg, "scope.auto_top_n", 4))]
+        markets = [m for m in markets if m in valid_keys]
+
+        def flags() -> list[dict[str, Any]]:
+            out = []
+            for region, delay, universe in markets:
+                row = conn.execute("SELECT COUNT(*), SUM(underutilized IS NOT NULL), SUM(underutilized = 1) FROM datafields "
+                                   "WHERE region = ? AND delay = ? AND universe = ? AND type IN ('MATRIX', 'VECTOR')",
+                                   (region, delay, universe)).fetchone()
+                out.append({"region": region, "delay": delay, "universe": universe, "fields": int(row[0] or 0),
+                            "known": int(row[1] or 0), "underutilized": int(row[2] or 0)})
+            return out
+
+        offset = float(get_path(cfg, "quota.day_utc_offset_hours", -5))
+        today = (datetime.now(timezone.utc) + timedelta(hours=offset)).date().isoformat()
+        cfg_get = lambda path, default=None: get_path(cfg, path, default)  # noqa: E731
+        try:
+            under = self.cached(f"under flags {markets}", 300, flags)
+            running = self.cached(f"programs {today} {get_path(cfg, 'programs', {})} {markets}", 60,
+                                  lambda: programs.view(conn, cfg_get, today, markets))
+        except sqlite3.OperationalError:          # a database from before the flag: the dashboard was not restarted yet
+            under, running = [], []
         return {"regions": region_rows, "categories": categories, "targets": get_path(cfg, "scope.targets", "auto"),
+                "underutilized_only": bool(get_path(cfg, "scope.underutilized_only", False)), "under": under,
+                "programs": running, "follow": str(get_path(cfg, "programs.follow", "ask")),
+                "themes_enabled": bool(get_path(cfg, "programs.enabled", True)),
                 "selected_categories": get_path(cfg, "scope.include_categories", []) or [],
                 "neutralizations": self._neutralizations(conn, "REGULAR"),
                 "selected_neutralizations": [str(n).upper() for n in (get_path(cfg, "simulation.neutralizations", []) or [])],
@@ -967,9 +1029,49 @@ class Api:
             if "neutralizations" in body:
                 neuts = self._clean_neutralizations(conn, body.get("neutralizations"))
                 overrides["simulation.neutralizations"] = neuts      # [] = no restriction (also overrides the file)
+            if "underutilized_only" in body:                         # only fields BRAIN marks Underutilized
+                overrides["scope.underutilized_only"] = bool(body.get("underutilized_only"))
             self._set(conn, "overrides", json.dumps(overrides))
+            self._cache.clear()
             return {"ok": True, "message": "Research focus saved. A running agent switches within a few seconds; "
                                            "simulations already queued outside the focus are cancelled."}
+        finally:
+            conn.close()
+
+    def program_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Follow a theme or competition, stop following it, or choose whether new ones are followed by themselves."""
+        conn = self.conn()
+        try:
+            overrides = load_overrides(conn)
+            cfg = load_agent_config(conn, self.settings.root)
+            if "follow_new" in body:
+                overrides["programs.follow"] = "auto" if body.get("follow_new") else "ask"
+                message = ("New themes and competitions are followed by themselves from now on, each until its last day."
+                           if body.get("follow_new") else
+                           "New themes and competitions are only shown from now on: press Follow on the ones you want.")
+            else:
+                key = str(body.get("key") or "")
+                offset = float(get_path(cfg, "quota.day_utc_offset_hours", -5))
+                today = (datetime.now(timezone.utc) + timedelta(hours=offset)).date().isoformat()
+                found = next((p for p in programs.collect(conn, today) if p.key == key), None)
+                if found is None:
+                    return {"ok": False, "message": "That theme or competition is not running any more."}
+                on = [k for k in (get_path(cfg, "programs.on", []) or []) if k != key]
+                off = [k for k in (get_path(cfg, "programs.off", []) or []) if k != key]
+                if body.get("follow"):
+                    if not found.has_scope() or not found.start or not found.end:
+                        return {"ok": False, "message": "Nothing to follow was read for this one: its announcement names no "
+                                                        "region, no field rule and no datasets, or its dates could not be read."}
+                    on.append(key)
+                    message = (f"The agent follows \"{found.title}\" until {found.end} ({programs.describe(found)}), then goes "
+                               "back to the focus you set. A running agent switches within a few seconds.")
+                else:
+                    off.append(key)
+                    message = f"The agent does not follow \"{found.title}\". A running agent switches within a few seconds."
+                overrides["programs.on"], overrides["programs.off"] = on[-40:], off[-40:]
+            self._set(conn, "overrides", json.dumps(overrides))
+            self._cache.clear()
+            return {"ok": True, "message": message}
         finally:
             conn.close()
 
@@ -1404,7 +1506,7 @@ class Api:
             return {"ready": True, "settings": settings, "sessions": sessions, "tools": tools, "targets": targets,
                     "directions": [d for d in directions.view(conn) if d["status"] == "active"],
                     "open": sum(1 for s in sessions if s["status"] in CODE_OPEN),
-                    "agent": {"alive": beat["alive"], "status": beat.get("status"), "lab": beat.get("code")}}
+                    "agent": {"alive": beat["alive"], "status": beat.get("status"), "lab": beat.get("codemode")}}
         finally:
             conn.close()
 
@@ -2178,6 +2280,8 @@ def make_handler(api: Api, allowed_hosts: set[str]):
                     return self._json(api.start_ideate())
                 if path == "/api/providers":
                     return self._json(api.save_providers(body.get("providers")))
+                if path == "/api/providers/claude":
+                    return self._json(api.add_claude())
                 if path == "/api/providers/key":
                     return self._json(api.save_key(str(body.get("key_env") or ""), body.get("value")))
                 if path == "/api/providers/models":
@@ -2214,12 +2318,16 @@ def make_handler(api: Api, allowed_hosts: set[str]):
                     return self._json(api.request_corr(str(body.get("alpha_id") or "")))
                 if path == "/api/focus":
                     return self._json(api.save_focus(dict(body)))
+                if path == "/api/program":
+                    return self._json(api.program_action(dict(body)))
                 if path == "/api/universe-test":
                     return self._json(api.request_universe_tests(str(body.get("alphas") or "")))
                 if path == "/api/login/password":
                     return self._json(api.login.password(body.get("email"), body.get("password"), bool(body.get("use_saved"))))
                 if path == "/api/login/biometrics":
                     return self._json(api.login.biometrics())
+                if path == "/api/login/reset":
+                    return self._json(api.login.reset())
                 if path == "/api/login/cookie":
                     return self._json(api.login.cookie(body.get("token")))
                 return self._json({"error": "not found"}, 404)

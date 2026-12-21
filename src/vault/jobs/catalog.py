@@ -122,7 +122,7 @@ class DatasetsJob(_Scoped):
 # Never differ between universes: taken from whichever universe was downloaded.
 STATIC_COLUMNS = ("dataset_id", "dataset_name", "type", "description", "category_id", "subcategory_id", "date_created")
 # Can differ per universe: a row filled from another universe keeps its own, a new one is marked `stats_from`.
-STAT_COLUMNS = ("coverage", "date_coverage", "user_count", "alpha_count", "pyramid_multiplier", "themes_json")
+STAT_COLUMNS = ("coverage", "date_coverage", "user_count", "alpha_count", "pyramid_multiplier", "themes_json", "underutilized")
 FIELD_KEY = ("field_id", "instrument_type", "region", "delay", "universe")
 
 

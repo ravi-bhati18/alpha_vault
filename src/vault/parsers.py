@@ -153,6 +153,7 @@ def datafield_row(f: dict[str, Any], scope: dict[str, Any], raw_ref: str | None 
         "pyramid_multiplier": f.get("pyramidMultiplier"),
         "date_created": f.get("dateCreated"),
         "themes_json": dumps(f.get("themes")),
+        "underutilized": None if f.get("underutilized") is None else int(bool(f.get("underutilized"))),
         "raw_ref": raw_ref,
     }
 
