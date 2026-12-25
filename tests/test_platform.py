@@ -18,7 +18,9 @@ from vault.storage import db
 DEFS = {"winsorize": "winsorize(x, std=4)", "ts_zscore": "ts_zscore(x, d)", "group_mean": "group_mean(x, weight, group)",
         "group_rank": "group_rank(x, group)", "ts_backfill": "ts_backfill(x,lookback = d, k=1)",
         "quantile": "quantile(x, driver = gaussian, sigma = 1.0)", "max": "max(x, y, ..)", "rank": "rank(x, rate=2)",
-        "ts_mean": "ts_mean(x, d)", "vec_avg": "vec_avg(x)", "ts_delta": "ts_delta(x, d)"}
+        "ts_mean": "ts_mean(x, d)", "vec_avg": "vec_avg(x)", "ts_delta": "ts_delta(x, d)",
+        "jump_decay": "jump_decay(x, d, sensitivity=0.5, force=0.1)", "ts_decay_exp_window": "ts_decay_exp_window(x, d, factor = f)",
+        "bucket": 'bucket(rank(x), range="0, 1, 0.1" or buckets = "2,5,6,7,10")'}
 
 
 class _Conn:
@@ -44,6 +46,40 @@ def test_signatures_catch_the_real_rejections():
     for ok in ("group_rank(ts_backfill(f, 252) / close, industry)", "rank(quantile(f, driver=\"cauchy\"))",
                "max(a, b, c)", "-rank(ts_backfill(f, lookback=63))", "group_mean(f, 1, industry)"):
         assert book.error(ok, groups) is None, ok
+
+
+def test_a_name_the_operator_does_not_have_is_caught_and_a_required_one_is_learned_from_the_platform(world, clock):  # noqa: F811
+    book = SignatureBook(_Conn())
+    # seen 23 Dec 2026: 'Unknown attribute "decay" encountered' (the input is called factor)
+    problem = book.error("ts_decay_exp_window(ts_backfill(f, 5), 10, decay=0.85)")
+    assert "no input named 'decay'" in problem and "factor" in problem
+    assert book.error("ts_decay_exp_window(ts_backfill(f, 5), 10, factor=0.85)") is None
+    assert book.error('bucket(rank(f), buckets="2,5,6,7,10")') is None       # an alternative the definition lists after "or"
+    # seen 23 Dec 2026, 89 times: jump_decay(x, d) -> 'Required attribute "sensitivity" must have a value'
+    assert book.error("rank(jump_decay(ts_backfill(f, 120), 21))") is None   # the definition shows a default: not known yet
+    message = 'Required attribute "sensitivity" must have a value. <linkToCommonErrorMessages>Learn more</linkToCommonErrorMessages>'
+    assert book.learn_required(message, "rank(jump_decay(ts_backfill(f, 120), 21))") == [("jump_decay", "sensitivity")]
+    assert "needs 'sensitivity' given by name" in book.error("rank(jump_decay(ts_backfill(f, 60), 5))")
+    assert book.error("rank(jump_decay(ts_backfill(f, 60), 5, sensitivity=0.5))") is None
+    assert book.learn_required(message, "rank(jump_decay(ts_backfill(f, 120), 21))") == []      # known already
+    assert book.learn_required("simulation status FAIL", "rank(jump_decay(f, 21))") == []
+
+    # in the agent: the refusal is remembered in the vault, and the next engine knows it from the start
+    conn = world[0]
+    conn.execute("INSERT OR REPLACE INTO operators(name, category, definition, raw_json, first_seen_at, last_synced_at) "
+                 "VALUES ('jump_decay', 'Time Series', 'jump_decay(x, d, sensitivity=0.5, force=0.1)', '{}', ?, ?)", (NOW, NOW))
+    engine = make_engine(world, clock)
+    engine.setup()
+    row = _queue(engine, "rank(jump_decay(ts_backfill(good1, 120), 21))")
+    conn.execute("UPDATE agent_candidates SET status = 'running' WHERE cand_id = ?", (row["cand_id"],))
+    engine._retry = lambda *_a: False
+    engine.on_result(SimResult(cand_id=row["cand_id"], alpha=None, error=message))
+    assert conn.execute("SELECT status FROM agent_candidates WHERE cand_id = ?", (row["cand_id"],)).fetchone()[0] == "failed"
+    assert any("jump_decay needs 'sensitivity'" in r[0] for r in conn.execute("SELECT message FROM agent_events"))
+    assert SignatureBook(conn).learned == {("jump_decay", "sensitivity")}
+    target = engine.targets[0]
+    assert not engine.enqueue("rank(jump_decay(ts_backfill(good1, 60), 10))", dict(target.settings), stage="style", idea_id=None,
+                              target=target, field_id="good1", dataset_id="ds1", priority=50)
 
 
 def test_calls_reads_nested_arguments():
@@ -177,15 +213,76 @@ def test_description_template_without_llm(world, clock):  # noqa: F811
 
 def test_properties_are_patched_with_tag_and_description(world, clock):  # noqa: F811
     conn, client, server, _ = world
-    engine = make_engine(world, clock, config=deep_merge(CONFIG, {"properties": {"enabled": True, "per_loop": 5}}))
+    engine = make_engine(world, clock, config=deep_merge(CONFIG, {"properties": {"enabled": True, "per_loop": 5,
+                                                                                  "category_tag": True}}))
     engine.setup()
     row = _queue(engine, "rank(ts_backfill(good1, 21))")
     conn.execute("UPDATE agent_candidates SET status = 'done', alpha_id = 'AL9', props_status = 'pending' "
                  "WHERE cand_id = ?", (row["cand_id"],))
     assert engine.properties_step() == 1
     body = server.patches["AL9"]
-    assert body["tags"] == ["alpha_vault"] and body["regular"]["description"].startswith("Idea: ")
+    # the second tag is the data category of the alpha's data set (ds1 is in the category "model")
+    assert body["tags"] == ["alpha_vault", "model"] and body["regular"]["description"].startswith("Idea: ")
+    assert set(body) == {"tags", "regular"}
     assert conn.execute("SELECT props_status FROM agent_candidates WHERE cand_id = ?", (row["cand_id"],)).fetchone()[0] == "done"
+    assert engine.category_tags(None, "good1") == ["model"]          # no data set stored: read from the field
+    engine.cfg = deep_merge(engine.cfg, {"properties": {"category_tag_format": "cat_{category}"}})
+    assert engine.category_tags("ds1") == ["cat_model"]
+    engine.cfg = deep_merge(engine.cfg, {"properties": {"category_tag": False}})
+    assert engine.category_tags("ds1") == []
+    plain = make_engine(world, clock)                                 # the key is not set: no category tag, as before
+    assert plain.category_tags("ds1") == []
+
+
+def test_alphas_tagged_earlier_get_the_category_tag_only_if_they_passed(world, clock):  # noqa: F811
+    conn, client, server, _ = world
+    engine = make_engine(world, clock, config=deep_merge(CONFIG, {"properties": {"enabled": True, "per_loop": 2,
+                                                                                  "category_tag": True}}))
+    engine.setup()
+    first = _queue(engine, "rank(ts_backfill(good1, 21))")
+    for n, (fails, verdict) in enumerate([("", "passing"), ("LOW_SHARPE", "weak"), ("", None)]):
+        conn.execute(
+            "INSERT INTO agent_candidates(sig, stage, status, priority, expression, settings_json, region, delay, universe, "
+            "field_id, dataset_id, created_at, alpha_id, props_status, tags_set, sharpe, fails, verdict) "
+            "VALUES (?, 'style', 'done', 50, ?, ?, 'USA', 1, 'TOP3000', 'good1', 'ds1', ?, ?, 'done', 'alpha_vault', 1.6, ?, ?)",
+            (f"old{n}", first["expression"], first["settings_json"], NOW, f"OLD{n}", fails, verdict))
+    server.alphas["OLD0"] = {"id": "OLD0", "tags": ["mine", "alpha_vault"]}      # a tag I put on it by hand
+    server.alphas["OLD2"] = {"id": "OLD2", "tags": ["alpha_vault"]}
+    assert engine.category_tag_backfill() == 2                        # the one that failed a check is left alone
+    states = dict(conn.execute("SELECT alpha_id, props_status FROM agent_candidates WHERE alpha_id LIKE 'OLD%'"))
+    assert states == {"OLD0": "retag", "OLD1": "done", "OLD2": "retag"}
+    for _ in range(4):
+        engine.properties_step()
+    assert {k: v["tags"] for k, v in server.patches.items() if k.startswith("OLD")} == {
+        "OLD0": ["mine", "alpha_vault", "model"], "OLD2": ["alpha_vault", "model"]}
+    assert all(set(v) == {"tags"} for k, v in server.patches.items() if k.startswith("OLD"))    # no new description
+    clock.sleep(120)
+    assert engine.category_tag_backfill() == 0                        # one walk, not one a minute
+
+
+def test_an_agent_started_as_the_superalpha_lab_only_switches_regular_alphas_on_when_asked(world, clock):  # noqa: F811
+    """Seen in the public edition (23 Dec 2026): Start on the SuperAlpha tab started the agent with regular alphas
+    off; the header said Running, Start agent was disabled, and no regular alpha was simulated for two days."""
+    conn = world[0]
+    engine = make_engine(world, clock)
+    seen = []
+    step = engine._step
+
+    def spy(desired, finalize):
+        seen.append(engine.regular)
+        if len(seen) == 3:                                             # what Start agent on the dashboard writes
+            with db.Transaction(conn):
+                engine.set_state("regular_desired", "run")
+        if len(seen) >= 6:
+            with db.Transaction(conn):
+                engine.set_state("desired", "stop")
+        return step(engine.get_state("desired", "run"), finalize)
+
+    engine._step = spy
+    engine.run(max_sims=4, regular=False)
+    assert seen[:3] == [False, False, False] and seen[3] is True and engine.regular
+    assert conn.execute("SELECT COUNT(*) FROM agent_events WHERE message LIKE 'regular alphas switched on%'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM agent_candidates").fetchone()[0] > 0     # regular work was queued after that
 
 
 def test_theme_settings_and_ranking(world, clock):  # noqa: F811

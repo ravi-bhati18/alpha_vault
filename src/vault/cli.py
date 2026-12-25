@@ -390,6 +390,26 @@ def agent_stop(ctx: typer.Context):
     _set_desired(ctx, "stop")
 
 
+@agent_app.command("report")
+def agent_report(ctx: typer.Context, days: int = typer.Option(1, "--days", help="How many quota days back, today included.")):
+    """What the agent's simulations found: totals, the best alphas that passed, where results come from. No network."""
+    from datetime import datetime, timedelta, timezone
+
+    from vault.agent import reporter
+    from vault.agent.settings import get_path, load_agent_config
+
+    conn = db.connect_readonly(ctx.obj.db_path)
+    if conn is None:
+        typer.echo("No database yet.")
+        return
+    try:
+        offset = float(get_path(load_agent_config(conn, ctx.obj.settings.root), "quota.day_utc_offset_hours", -5))
+        today = (datetime.now(timezone.utc) + timedelta(hours=offset)).date().isoformat()
+        typer.echo(reporter.markdown(reporter.build(conn, today, days)))
+    finally:
+        conn.close()
+
+
 @agent_app.command("status")
 def agent_status(ctx: typer.Context):
     """Agent state, today's numbers and the ready list. No network."""

@@ -1,5 +1,43 @@
 # Changes
 
+## 0.8.0
+
+- **Fixed: only SuperAlphas were simulated.** Start on the SuperAlpha tab started the agent as "lab only" when no
+  agent was running; the top of the page then said Running, Start agent was disabled, and no regular alpha was
+  simulated until Stop and Start were pressed. Now the top says "SuperAlpha lab only · regular alphas are off",
+  and Start regular alphas switches them on in the running agent within seconds; the lab keeps running.
+- **Fixed: syncing your alphas again read the whole history (hours).** The later runs asked the platform for
+  alphas "modified since the last sync". On 22 Dec 2026 the platform did not apply that filter and returned
+  341,007 alphas in 3.9 hours. New alphas are now read by their creation date, the way the full download walks
+  the history. The "modified since" pass is still asked, and ends after one request when an alpha comes back
+  that is older than the date asked for (the run then says so). A sync with nothing new is a handful of
+  requests. A sync of the older kind that was stopped half way is not continued.
+- **A tag with the data category.** Every alpha the agent simulates gets one more tag: the data category of its
+  main field (analyst, fundamental, sentiment ...), as BRAIN names it. Alphas simulated earlier that passed
+  their checks get it added; their own tags and descriptions stay. `properties.category_tag`,
+  `category_tag_format` and `category_backfill` (passed | all | off) in `config/agent.yaml`.
+- **Alphas tab: passed alphas are one press away.** Three buttons with their counts: Passed every check, Ready to
+  submit, Being screened. If nothing is ready yet the tab opens on Passed every check. New: a Data category
+  column, filters by region and data category, a search box (field, data set, operator or alpha id), an order
+  (Sharpe, fitness, score, turnover, newest), and Export CSV of the list as filtered.
+- **Report (Alphas tab, and `vault agent report --days N`).** What the last days of simulations found, readable in
+  a minute: totals, the best alphas that passed, results by data category and by region, the checks that failed
+  most, the errors, the queue, and a few observations drawn from those counts. Download as a text file.
+  Counts of your vault only: no platform call, no model call. See `docs/report.md`.
+- **Claude with an API key.** New provider `claude_api` (Settings > LLM providers > Add a provider): paste a key
+  from the Claude Console, press Save key and Test. It talks to the Claude Platform's Messages API directly; the
+  model is `claude-opus-5-6` unless you set another (`claude-sonnet-5-6`, `claude-haiku-5-5`; Load models lists
+  what your key has). The Claude Code CLI provider, which uses a Claude login and no key, is still there.
+- **AQP descriptions.** The writer now gets each field's full note, the platform's definition of every operator
+  used, which side is bought and what the settings do; it must name every data field, go through the operators
+  from the inside out, and leave performance numbers out. Each text is checked and sent back with what is wrong,
+  two times at most. See `docs/aqp.md`.
+- **Fewer simulations lost to refused expressions.** An input name the operator does not have (seen:
+  `ts_decay_exp_window(x, d, decay=0.85)`, the input is `factor`) is caught before simulating. An input the
+  platform asks for by name although the definition shows a default (seen 89 times:
+  `jump_decay(x, d)` > "Required attribute sensitivity must have a value") is learned from the refusal and
+  not queued again without it.
+
 ## 0.7.0
 
 - **The agent follows what runs on the platform now (Research tab).** It reads the theme announcements and the

@@ -38,6 +38,17 @@ inside the cycle, delay. The pasted text is given to the model together with you
    pick loses up to half of its score.
 5. **The descriptions.** For each pick the model writes Idea / Rationale for data used / Rationale for operators
    used, or the form the pasted FAQ asks for. Edit it before you paste it.
+   - *What the writer is given:* the expression, each field's description with its data set, category and type, the
+     platform's own definition of every operator used, which side is bought (a leading minus turns the sign), and
+     what the settings do (neutralization, decay). The idea as the reviewer judged it is passed on.
+   - *What it is asked for:* the hypothesis with who is bought and sold and over what horizon; every data field
+     named by its id with what it measures; the operators from the inside out with their windows; no performance
+     numbers and no praise; 80 to 220 words.
+   - *The check:* each text is checked for the three parts, a length of at least 100 characters, every data field
+     named, and no talk of results (Sharpe, fitness, backtest ...). A text that misses a check goes back to the
+     model with what is wrong, two times at most. A text that still misses a part or is too short is not used:
+     the vault's own description stays. A softer point still open is shown under the text.
+     These checks are this project's own; they are not rules of the platform or of the competition.
 
 Without a provider that may see your alphas, steps 3 and 5 are skipped: the measured numbers decide and the
 description comes from the vault's own rules.

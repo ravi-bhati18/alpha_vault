@@ -457,6 +457,51 @@ def test_dashboard_marks_alphas_that_passed_every_check_and_shows_what_fixes_did
     assert [r["expression"] for r in blue] == ["group_rank(ts_zscore(ts_backfill(mdl_a, 60), 120), country)"] and blue[0]["all_pass"]
     recent = {r["alpha_id"]: r["all_pass"] for r in api.candidates("recent", 50)["rows"]}
     assert recent == {"NM1": False, "NM2": True}                      # the one that still fails Japan is not blue
+    # the Alphas tab: how many alphas each main list holds, the data category of each, filters and a CSV file
+    category = conn.execute("SELECT category_id FROM datasets WHERE dataset_id = 'model9' LIMIT 1").fetchone()[0]
+    listed = api.candidates("allpass", 50)
+    assert listed["counts"] == {"allpass": 1, "ready": 0, "screening": 0} and listed["total"] == 1
+    assert blue[0]["category"] == category and listed["categories"] == [category] and listed["regions"] == ["ASI"]
+    assert [r["alpha_id"] for r in api.candidates("recent", 50, category=category, sort="sharpe")["rows"]] == ["NM1", "NM2"]
+    assert api.candidates("recent", 50, category="no such category")["rows"] == []
+    assert api.candidates("recent", 50, region="USA")["total"] == 0
+    assert [r["alpha_id"] for r in api.candidates("recent", 50, q="GROUP_RANK")["rows"]] == ["NM2"]      # an operator
+    assert [r["alpha_id"] for r in api.candidates("recent", 50, q="nm1")["rows"]] == ["NM1"]             # an alpha id
+    assert api.candidates("recent", 50, q="mdl_a")["total"] == 2 and api.candidates("recent", 50, q="mdl%a")["total"] == 0
+    # the report: the same vault, counted for the last days
+    from vault.agent import reporter
+    rep = reporter.build(conn, engine.today(), 1)
+    assert rep["totals"] == {"simulated": 1, "done": 1, "failed": 0, "passed": 1, "ready": 0}       # NM1 has no sim day
+    assert [b["alpha_id"] for b in rep["best"]] == ["NM2"] and rep["best"][0]["category"] == category
+    assert rep["categories"] == [{"name": category, "sims": 1, "passed": 1, "best": 1.9, "rate": 1.0}]
+    assert rep["regions"][0]["name"] == "ASI D1" and rep["checks"] == []
+    assert any("none is marked ready yet" in n for n in rep["notes"])
+    text = reporter.markdown(rep)
+    assert text.startswith("# Alpha Vault report: today") and "| NM2 | ASI D1 MINVOL1M |" in text and "## By data category" in text
+    conn.execute("UPDATE agent_candidates SET sim_day = ?, fails = 'LOW_ASI_JPN_SHARPE,LOW_FITNESS' WHERE sig = 'nm1'", (engine.today(),))
+    rep = reporter.build(conn, engine.today(), 7)
+    assert rep["totals"]["simulated"] == 2 and rep["checks"][0] in ({"check": "LOW_ASI_JPN_SHARPE", "count": 1}, {"check": "LOW_FITNESS", "count": 1})
+    assert reporter.build(conn, "2020-01-01", 1)["notes"][0].startswith("No simulation was started")
+    shown = api.report(1)
+    assert shown["best"][0]["url"].endswith("/NM2") and shown["markdown"].startswith("# Alpha Vault report")
+    conn.execute("UPDATE agent_candidates SET sim_day = NULL, fails = 'LOW_ASI_JPN_SHARPE' WHERE sig = 'nm1'")
+    # an agent that was started from the SuperAlpha tab runs the lab only: Start (or Resume) at the top switches the
+    # regular alphas on in that running agent, and starts no second one
+    engine.regular = False
+    engine.heartbeat("running")
+    spawned = []
+    api._spawn = lambda *a, **k: spawned.append(1)
+    for action in ("start", "resume"):
+        conn.execute("DELETE FROM agent_state WHERE key = 'regular_desired'")
+        said = api.agent_action(action)
+        assert said["ok"] and said["message"].startswith("Regular alphas switched on")
+        assert conn.execute("SELECT value FROM agent_state WHERE key = 'regular_desired'").fetchone()[0] == "run"
+    engine.regular = True
+    engine.heartbeat("running")
+    assert api.agent_action("resume")["message"] == "resume requested." and not spawned
+    lines = api.candidates_csv("recent", q="group_rank").strip().split("\n")
+    assert lines[0].startswith("alpha_id,region,delay,universe,category,") and len(lines) == 2
+    assert lines[1].startswith(f"NM2,ASI,1,MINVOL1M,{category},model9,mdl_a,1.9,")
     view = api.explore_view()
     assert view["fixes"] == [{"region": "ASI", "gate": "japan", "fix": "outer group_rank by country", "tries": 1, "fixed": 1,
                               "gain": 0.8, "used": True, "judged": False}]
@@ -564,7 +609,7 @@ def test_gate_tag_rules():
 
 def test_alphas_that_pass_the_gates_get_a_tag_with_their_properties(asia, clock):
     conn, _, server, _ = asia
-    engine = make(asia, clock, {"properties": {"enabled": True, "per_loop": 50, "gate_tags": GATE_TAGS}})
+    engine = make(asia, clock, {"properties": {"enabled": True, "per_loop": 50, "gate_tags": GATE_TAGS, "category_tag": False}})
     engine.setup()
     with db.Transaction(conn):
         regions.port(engine, engine.targets[0], PROFILE)
@@ -592,7 +637,7 @@ def test_alphas_simulated_earlier_get_the_tag_added_and_keep_their_own_tags(asia
     from conftest import test_settings
     from vault.dashboard.server import Api
     conn, _, server, _ = asia
-    engine = make(asia, clock, {"properties": {"enabled": True, "per_loop": 2, "gate_tags": GATE_TAGS}})
+    engine = make(asia, clock, {"properties": {"enabled": True, "per_loop": 2, "gate_tags": GATE_TAGS, "category_tag": False}})
     engine.setup()
     target = engine.targets[0]
     old = [(1, 1.35, JPN_OK), (2, 1.8, JPN_FAIL), (3, 1.8, ROBUST_FAIL), (4, 1.35, JPN_OK), (5, 0.9, JPN_OK)]

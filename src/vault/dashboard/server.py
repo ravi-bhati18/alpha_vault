@@ -35,6 +35,7 @@ from vault.agent import programs
 from vault.agent import widesearch
 from vault.agent.codemode import OPEN as CODE_OPEN, request_session as code_request
 from vault.agent.llm import (CLAUDE_MODELS, FREE_PRESETS, PRESETS, LLMError, build_chain, env_file_values, find_cli, key_hint,
+                             provider_kind,
                              url_slots, claude_cli_allowed, default_providers,
                              write_env_key)
 from vault.agent.settings import EDITABLE, coerce, get_path, load_agent_config, load_file, load_overrides
@@ -72,6 +73,11 @@ VIEWS = {
     # met a rule of properties.gate_tags: tagged on BRAIN, or waiting for the agent to tag it
     "tagged": "status = 'done' AND (props_status = 'retag'{tags})",
 }
+# The views whose size is shown on the Alphas tab's buttons, so passed alphas are one press away.
+COUNTED = ("allpass", "ready", "screening")
+SORTS = {"sharpe": "sharpe DESC", "fitness": "fitness DESC", "score": "score DESC", "newest": "finished_at DESC",
+         "turnover": "turnover ASC"}
+CATEGORY_SQL = "(SELECT d.category_id FROM datasets d WHERE d.dataset_id = agent_candidates.dataset_id LIMIT 1)"
 ORDER = {"ready": "finished_at DESC", "screening": "score DESC", "guard": "finished_at DESC", "promising": "ABS(score) DESC",
          "correlated": "finished_at DESC", "recent": "finished_at DESC", "failed": "finished_at DESC",
          "queued": "(status = 'running') DESC, priority DESC", "tests": "finished_at DESC", "allpass": "finished_at DESC",
@@ -485,7 +491,26 @@ class Api:
                             "judged": entry["tries"] >= int(budget["min_tries"])})
         return sorted(out, key=lambda r: (r["region"], r["gate"], -r["tries"]))
 
-    def candidates(self, view: str, limit: int) -> dict[str, Any]:
+    @staticmethod
+    def _cand_filters(region: str | None, category: str | None, q: str | None) -> tuple[str, list[Any]]:
+        """The Alphas tab's own filters: region, data category of the alpha's data set, and a search text that is
+        looked for in the expression, the field, the data set and the alpha id."""
+        sql, args = "", []
+        if region:
+            sql += " AND region = ?"
+            args.append(region.upper())
+        if category:
+            sql += " AND dataset_id IN (SELECT dataset_id FROM datasets WHERE category_id = ?)"
+            args.append(category)
+        if q and q.strip():
+            text = "%" + q.strip().lower().replace("%", "").replace("_", "\\_") + "%"
+            sql += (" AND (LOWER(expression) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(field_id, '')) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(COALESCE(dataset_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(alpha_id, '')) LIKE ? ESCAPE '\\')")
+            args += [text] * 4
+        return sql, args
+
+    def candidates(self, view: str, limit: int, region: str | None = None, category: str | None = None,
+                   q: str | None = None, sort: str | None = None, cap: int = 500) -> dict[str, Any]:
         where, args = VIEWS.get(view, VIEWS["ready"]), []
         conn = self.conn()
         try:
@@ -493,13 +518,24 @@ class Api:
                 rules = get_path(load_agent_config(conn, self.settings.root), "properties.gate_tags", []) or []
                 args = [f",{r['tag']}," for r in rules if isinstance(r, dict) and r.get("tag")]
                 where = where.format(tags="".join(" OR instr(',' || COALESCE(tags_set, '') || ',', ?) > 0" for _ in args))
+            extra, extra_args = self._cand_filters(region, category, q)
+            order = SORTS.get(sort or "", ORDER.get(view, "finished_at DESC"))
             rows = [dict(r) for r in conn.execute(
                 f"""SELECT cand_id, parent_id, alpha_id, stage, status, verdict, idea_id, region, delay, universe, dataset_id,
                            field_id, expression, settings_json, sharpe, fitness, turnover, returns, drawdown, score,
                            fails, self_corr, self_corr_with, error, round, finished_at, train_sharpe, test_sharpe, margin,
-                           dsr, exp_retention, guard_json, region_json, tags_set, props_status
-                    FROM agent_candidates WHERE {where} ORDER BY {ORDER.get(view, 'finished_at DESC')} LIMIT ?""",
-                (*args, max(1, min(limit, 500))))]
+                           dsr, exp_retention, guard_json, region_json, tags_set, props_status, {CATEGORY_SQL} AS category
+                    FROM agent_candidates WHERE ({where}){extra} ORDER BY {order} LIMIT ?""",
+                (*args, *extra_args, max(1, min(limit, cap))))]
+            total = conn.execute(f"SELECT COUNT(*) FROM agent_candidates WHERE ({where}){extra}", (*args, *extra_args)).fetchone()[0]
+            counts = {v: conn.execute(f"SELECT COUNT(*) FROM agent_candidates WHERE ({VIEWS[v]}){extra}", extra_args).fetchone()[0]
+                      for v in COUNTED}
+            # what the two filters can be set to: the regions and data categories of finished alphas
+            regions_ = [r[0] for r in conn.execute(
+                "SELECT region FROM agent_candidates WHERE status = 'done' AND region IS NOT NULL GROUP BY region ORDER BY region")]
+            categories = [r[0] for r in conn.execute(
+                "SELECT DISTINCT d.category_id FROM datasets d WHERE d.category_id IS NOT NULL AND d.dataset_id IN "
+                "(SELECT dataset_id FROM agent_candidates WHERE status = 'done' GROUP BY dataset_id) ORDER BY 1")]
             states = self._corr_states(conn, [r["alpha_id"] for r in rows if r["alpha_id"]])
             checked = self._robust_states(conn, [r["alpha_id"] for r in rows if r["alpha_id"]])
             tests, originals = self._universe_tests(conn, rows)
@@ -520,9 +556,43 @@ class Api:
                 row["url"] = BRAIN_ALPHA_URL + row["alpha_id"] if row["alpha_id"] else None
                 row["all_pass"] = bool(row["status"] == "done" and row["fails"] == "" and row["sharpe"] is not None
                                        and row["verdict"] != "neighbour")
-            return {"view": view, "rows": rows}
+            return {"view": view, "rows": rows, "total": total, "counts": counts, "regions": regions_,
+                    "categories": categories, "sort": sort if sort in SORTS else ""}
         finally:
             conn.close()
+
+    def report(self, days: int = 1) -> dict[str, Any]:
+        """The agent's report for the last days (Alphas tab: Report). Counts of this vault only; no platform call."""
+        from vault.agent import reporter
+
+        conn = self.conn()
+        try:
+            offset = float(get_path(load_agent_config(conn, self.settings.root), "quota.day_utc_offset_hours", -5))
+            today = (datetime.now(timezone.utc) + timedelta(hours=offset)).date().isoformat()
+            out = reporter.build(conn, today, days)
+            for row in out["best"]:
+                row["url"] = BRAIN_ALPHA_URL + row["alpha_id"] if row["alpha_id"] else None
+            out["markdown"] = reporter.markdown(out)
+            return out
+        finally:
+            conn.close()
+
+    CSV_COLUMNS = ("alpha_id", "region", "delay", "universe", "category", "dataset_id", "field_id", "sharpe", "fitness",
+                   "turnover", "returns", "drawdown", "margin", "train_sharpe", "test_sharpe", "score", "self_corr",
+                   "verdict", "fails", "stage", "tags", "finished_at", "expression")
+
+    def candidates_csv(self, view: str, **filters: Any) -> str:
+        """The rows of an Alphas view as CSV (the tab's Export button): a file for a spreadsheet or another tool."""
+        import csv
+        import io
+
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(self.CSV_COLUMNS)
+        for row in self.candidates(view, 20_000, cap=20_000, **filters)["rows"]:
+            writer.writerow([",".join(row["tags"]) if c == "tags" else ("" if row.get(c) is None else row.get(c))
+                             for c in self.CSV_COLUMNS])
+        return out.getvalue()
 
     def _universe_tests(self, conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> tuple[dict[int, list], dict[int, str]]:
         """For the listed candidates: their runs in my testing universes, and (for a run that is itself such a
@@ -673,7 +743,7 @@ class Api:
         rows = []
         for item in listed:
             name = str(item.get("name"))
-            kind = item.get("type") or ("claude_cli" if name == "claude" else "openai_compat")
+            kind = provider_kind(item)
             preset = PRESETS.get(str(item.get("preset") or name), {})
             key_env = item.get("key_env", preset.get("key_env", "")) if kind != "claude_cli" else ""
             value = (keys.get(key_env) or os.environ.get(key_env)) if key_env else None
@@ -684,7 +754,8 @@ class Api:
                          "needs": [{"env": n, "set": have(n)} for n in url_slots(base_url)] if kind != "claude_cli" else [],
                          "key_env": key_env, "key_url": preset.get("key_url", ""), "key": key_hint(value),
                          "key_in_file": bool(key_env and keys.get(key_env)),
-                         "models": item.get("models") or ({} if kind != "claude_cli" else {
+                         "models": item.get("models") or (dict(preset.get("models") or {}) if kind == "anthropic" else {}
+                                                          if kind != "claude_cli" else {
                              "plan": get_path(cfg, "research.plan_model", "sonnet"),
                              "review": get_path(cfg, "research.review_model", "sonnet"),
                              "triage": get_path(cfg, "research.triage_model", "haiku")}),
@@ -755,6 +826,8 @@ class Api:
                     raise ValueError(f"Provider name {name!r} is invalid or used twice")
                 seen.add(name)
                 kind = "claude_cli" if (item.get("type") == "claude_cli" or name == "claude") else "openai_compat"
+                if kind == "openai_compat" and PRESETS.get(name, {}).get("type") == "anthropic":
+                    kind = "anthropic"            # Claude with an API key: only as the preset, the host is not editable
                 out: dict[str, Any] = {"name": name, "type": kind, "enabled": bool(item.get("enabled", True))}
                 models = {k: str(v).strip() for k, v in (item.get("models") or {}).items()
                           if k in ("plan", "review", "triage", "default") and str(v or "").strip()}
@@ -1122,6 +1195,10 @@ class Api:
             if action == "start":
                 if beat["alive"]:
                     self._set(conn, "desired", "run")
+                    if beat.get("regular") is False:      # it was started from the SuperAlpha tab: only the lab runs
+                        self._set(conn, "regular_desired", "run")
+                        return {"ok": True, "message": "Regular alphas switched on: the running agent starts simulating them "
+                                                       "within seconds. The SuperAlpha lab keeps running."}
                     return {"ok": True, "message": "Agent is already running; resumed."}
                 if self.session()["seconds_left"] < 120:
                     return {"ok": False, "message": "Your BRAIN session has expired. Press Log in (top of the page) first."}
@@ -1160,6 +1237,11 @@ class Api:
                                                "Simulations already running on BRAIN are picked up again."}
             if action in ("pause", "resume", "stop"):
                 self._set(conn, "desired", {"pause": "pause", "resume": "run", "stop": "stop"}[action])
+                if action == "resume" and beat["alive"] and beat.get("regular") is False:
+                    # the top button of a live agent sends "resume": for an agent that runs the lab only it means the same
+                    self._set(conn, "regular_desired", "run")
+                    return {"ok": True, "message": "Regular alphas switched on: the running agent starts simulating them "
+                                                   "within seconds. The SuperAlpha lab keeps running."}
                 return {"ok": True, "message": f"{action} requested."}
             return {"ok": False, "message": "unknown action"}
         finally:
@@ -1976,7 +2058,8 @@ class Api:
             if self.session()["seconds_left"] < 120:
                 return {"ok": False, "message": "Your BRAIN session has expired. Press Log in (top of the page) first."}
             self._spawn(("--super-only",))
-            return {"ok": True, "message": "Agent starting with the SuperAlpha lab only (regular alphas stay off)."}
+            return {"ok": True, "message": "Agent starting with the SuperAlpha lab only. Regular alphas stay off until you "
+                                           "press Start agent at the top of the page."}
         finally:
             conn.close()
 
@@ -2230,8 +2313,37 @@ def make_handler(api: Api, allowed_hosts: set[str]):
                     return self._send(200, page.encode(), "text/html")
                 if url.path == "/api/overview":
                     return self._json(api.overview())
-                if url.path == "/api/candidates":
-                    return self._json(api.candidates(query.get("view", ["ready"])[0], int(query.get("limit", ["100"])[0])))
+                if url.path in ("/api/report", "/api/report.md"):
+                    try:
+                        days = int(query.get("days", ["1"])[0])
+                    except ValueError:
+                        days = 1
+                    out = api.report(days)
+                    if url.path.endswith(".md"):
+                        body = out["markdown"].encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="alpha_vault_report_{out["today"]}.md"')
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return None
+                    return self._json(out)
+                if url.path in ("/api/candidates", "/api/candidates.csv"):
+                    one = lambda k: (query.get(k, [""])[0] or None)  # noqa: E731
+                    filters = {"region": one("region"), "category": one("category"), "q": one("q"), "sort": one("sort")}
+                    if url.path.endswith(".csv"):
+                        view_ = query.get("view", ["allpass"])[0]
+                        self.send_response(200)
+                        body = api.candidates_csv(view_, **filters).encode("utf-8-sig")
+                        self.send_header("Content-Type", "text/csv; charset=utf-8")
+                        self.send_header("Content-Disposition", f'attachment; filename="alphas_{re.sub("[^a-z]", "", view_)}.csv"')
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return None
+                    return self._json(api.candidates(query.get("view", ["ready"])[0], int(query.get("limit", ["100"])[0]),
+                                                     **filters))
                 if url.path == "/api/ideas":
                     return self._json(api.ideas())
                 if url.path == "/api/settings":

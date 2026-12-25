@@ -148,13 +148,53 @@ def calls(code: str) -> list[Call]:
     return out
 
 
+REQUIRED_ATTRIBUTE = re.compile(r'Required attribute "([A-Za-z_][A-Za-z0-9_]*)" must have a value')
+
+
 class SignatureBook:
     def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
         self.sigs: dict[str, Signature] = {}
+        self.texts: dict[str, str] = {}
         for name, definition in conn.execute("SELECT name, definition FROM operators"):
             sig = parse_signature(name, definition)
             if sig is not None:
                 self.sigs[name] = sig
+                self.texts[name] = definition or ""
+        # Inputs the platform asked for by name although the operator's definition shows a default for them
+        # (seen 23 Dec 2026: jump_decay(x, d) -> 'Required attribute "sensitivity" must have a value', 89 times).
+        # Learned from the platform's own answer, kept in the vault, checked before anything is queued again.
+        self.learned: set[tuple[str, str]] = set()
+        try:
+            row = conn.execute("SELECT value FROM agent_state WHERE key = 'learned_required'").fetchone()
+            self.learned = {(str(o), str(a)) for o, a in json.loads(row[0])} if row and row[0] else set()
+        except (sqlite3.Error, ValueError, TypeError, AttributeError):
+            self.learned = set()
+
+    def learn_required(self, message: str | None, code: str) -> list[tuple[str, str]]:
+        """From a simulation the platform refused with 'Required attribute "x" must have a value': which operator
+        of the expression has an input of that name that was not given. Remembered, so it is not simulated again."""
+        m = REQUIRED_ATTRIBUTE.search(message or "")
+        if not m:
+            return []
+        attr, found = m.group(1), []
+        for call in calls(code):
+            sig = self.sigs.get(call.op)
+            if sig is None or attr not in sig.params or attr in call.keywords:
+                continue
+            if sig.params.index(attr) < len(call.positional):       # it was given by position
+                continue
+            if (call.op, attr) not in self.learned:
+                found.append((call.op, attr))
+        if found:
+            self.learned |= set(found)
+            try:
+                self.conn.execute("INSERT INTO agent_state(key, value, updated_at) VALUES ('learned_required', ?, datetime('now')) "
+                                  "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                                  (json.dumps(sorted(self.learned)),))
+            except (sqlite3.Error, TypeError):
+                pass
+        return found
 
     def error(self, code: str, groups: set[str] | frozenset[str] = SUPPORT_FIELDS) -> str | None:
         """First argument problem the platform would reject, or None."""
@@ -166,6 +206,18 @@ class SignatureBook:
             sig = self.sigs.get(call.op)
             if sig is None:
                 continue
+            # a name the operator's definition does not contain at all (e.g. ts_decay_exp_window(x, d, decay=0.85):
+            # its input is called factor). Only when the word is nowhere in the definition, which may list
+            # alternatives in ways the reader above does not split.
+            text = self.texts.get(call.op, "")
+            for k in call.keywords:
+                if k not in sig.params and not sig.variadic and not re.search(rf"\b{re.escape(k)}\b", text):
+                    named = [p for p in sig.params if p not in sig.required]
+                    return (f"{call.op} has no input named '{k}'"
+                            + (f" (its named inputs: {', '.join(named)})" if named else " (it takes no named input)"))
+            for op, attr in self.learned:
+                if op == call.op and attr not in call.keywords and sig.params.index(attr) >= len(call.positional):
+                    return f"{call.op} needs '{attr}' given by name (e.g. {attr}=...): the platform refuses it without"
             given = len(call.positional) + len([k for k in call.keywords if k in sig.required])
             if given < len(sig.required) and not sig.variadic:
                 return (f"{call.op} needs {len(sig.required)} inputs ({', '.join(sig.required)}), "

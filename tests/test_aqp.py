@@ -57,6 +57,8 @@ def vault(tmp_path):
 class Judge:
     name, share_track_record = "claude", True
 
+    bad_first = 0
+
     def __init__(self, scores=None):
         self.prompts, self.scores = [], scores or {}
 
@@ -69,8 +71,14 @@ class Judge:
         if schema is aqp.JUDGE_SCHEMA:
             return LLMReply({"alphas": [{"ref": r, "idea": f"idea of {r}", "idea_score": self.scores.get(r, 3),
                                         "strengths": "plain", "concerns": "none"} for r in refs]}, "m", 5, 100, 50)
+        exprs = {line.split(":")[0]: line.split(": ", 1)[1] for line in prompt.splitlines()
+                 if line[:1] == "A" and line[1:2].isdigit() and ": " in line[:5]}
+        self.writes = getattr(self, "writes", 0) + 1
+        if self.bad_first and self.writes <= self.bad_first:           # a lazy first text: no parts, and it boasts
+            return LLMReply({"descriptions": [{"ref": r, "description": "A robust alpha with a high Sharpe. " * 4} for r in refs]}, "m", 5)
         return LLMReply({"descriptions": [{"ref": r, "description": f"Idea: the reason behind {r}.\nRationale for data used: "
-                                           "what it measures.\nRationale for operators used: what they do."} for r in refs]}, "m", 5)
+                                           f"{exprs[r]} is what it measures.\nRationale for operators used: what they do."}
+                                          for r in refs]}, "m", 5)
 
 
 def test_the_cycle_and_the_pool(vault):
@@ -98,6 +106,26 @@ def test_three_different_ideas_with_descriptions_and_no_alpha_id_for_the_model(v
     sent = "\n".join(judge.prompts)
     assert "rank(ts_backfill(quality1, 120))" in sent and "Earnings quality score" in sent
     assert not any(a in sent for a in ("AAA1", "AAA2", "BBB1", "CCC1", "FFF1"))
+    # the writer is told more than the judge: which side is bought, and what the settings do
+    assert "sign: no leading minus" in sent and "neutralization" in sent and "Write the description of every alpha above." in sent
+    assert all(p.get("text_checks") in (None, []) for p in out["picks"])
+
+    # a first text without the three parts that boasts about results is sent back with what is wrong, once
+    lazy = Judge({"A1": 4, "A2": 4, "A3": 5})
+    lazy.bad_first = 1
+    out = aqp.suggest(vault, {}, LLMChain([lazy]), "2026-12-10", lambda: NOW)
+    assert all(p["text"].startswith("Idea: the reason behind") and p["text_by"].endswith(":m") for p in out["picks"])
+    assert lazy.writes == 2 and "what is wrong with it: " in lazy.prompts[-1] and "these parts are missing: Idea:" in lazy.prompts[-1]
+    assert "it talks about results (sharpe)" in lazy.prompts[-1] and "your last text for A" in lazy.prompts[-1]
+    # a writer that never gets it right is asked three times in all, then the vault's own description stays
+    stubborn = Judge({"A1": 4, "A2": 4, "A3": 5})
+    stubborn.bad_first = 99
+    out = aqp.suggest(vault, {}, LLMChain([stubborn]), "2026-12-10", lambda: NOW)
+    assert stubborn.writes == 3 and all(p["text_by"] == "rules" for p in out["picks"])
+    assert "missed a part or were too short" in out["note"]
+    assert aqp.check_description("Idea: x.\nRationale for data used: quality1 y.\nRationale for operators used: z." + " w" * 30,
+                                 ["quality1", "other2"]) == ["these data fields are not named and explained: other2"]
+
     aqp.store_set(vault, "aqp.faq", "Only alphas with a written rationale count.", NOW)
     aqp.suggest(vault, {}, LLMChain([judge]), "2026-12-10", lambda: NOW)
     assert "Only alphas with a written rationale count." in judge.prompts[-1]

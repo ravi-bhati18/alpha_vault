@@ -233,6 +233,11 @@ properties:                       # set on every alpha the agent simulates (PATC
   description: true               # Idea / Rationale for data used / Rationale for operators used, no LLM call
   scope: all                      # all | good (skip weak results and robustness neighbours)
   per_loop: 2                     # PATCH requests per agent loop
+  # A tag with the data category of the alpha's main field (analyst, fundamental, sentiment ...), so an alpha can be
+  # found by category on the platform and on the Alphas tab. The category is the data set's own, as BRAIN names it.
+  category_tag: true
+  category_tag_format: "{category}"   # e.g. "cat_{category}" if you want a prefix
+  category_backfill: passed       # alphas simulated earlier: passed (those that passed their checks) | all | off
   # Extra tag for an alpha that passed its region's gates, read from the simulation's own checks. The first rule an
   # alpha meets gives the tag: Sharpe above min_sharpe and every gate named (robust = Robust Universe Sharpe and
   # returns, japan = Japan Sharpe, investability) present and not failed. Alphas simulated earlier get it added

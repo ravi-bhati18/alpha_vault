@@ -31,6 +31,7 @@ API returns, honours `Retry-After`, and stops cleanly instead of hammering when 
 | Overview | Today's simulations, the funnel, the data vault with **Sync data** and **Sync alphas**. (The **Sync** button at the top of every tab does both.) |
 | Research | Your research direction (what you want researched, in your own words), and where the agent works: region, delay, primary universe, testing universes, data categories. |
 | Research: Themes and competitions | What runs on the platform now (themes, your competitions), read from its announcements, and whether the agent follows it until its last day. "Use under-utilised fields only" is in the Research focus below it; see `docs/programs.md`. |
+| Alphas: lists, filters, report | Three buttons with counts (Passed every check, Ready to submit, Being screened), filters by region and data category, a search box (field, data set, operator, alpha id), an order, Export CSV, and Report: what the last days of simulations found. See `docs/report.md`. |
 | Research: Code mode | Sessions in which the model researches with small programs and builds its own tools. A wide search plans up to 1,000 expressions on 200+ fields of up to 10 datasets and queues them by belief and diversity; see `docs/codemode.md`. |
 | Research: First looks | First looks at data fields never simulated: coverage per data category, signals found, the AI team. |
 | Research: Idea library | The idea templates in use. |

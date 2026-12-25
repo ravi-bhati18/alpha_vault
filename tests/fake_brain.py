@@ -49,7 +49,7 @@ class FakeAlphaServer:
             rows = [a for a in rows if a["status"] == params["status"]]
         if "is.sharpe>" in params:
             rows = [a for a in rows if a["is"]["sharpe"] >= float(params["is.sharpe>"])]
-        if "dateModified>" in params:
+        if "dateModified>" in params and not getattr(self, "ignore_modified", False):
             since = datetime.fromisoformat(params["dateModified>"])
             rows = [a for a in rows if datetime.fromisoformat(a["dateModified"]) >= since]
         if "dateCreated>" in params:

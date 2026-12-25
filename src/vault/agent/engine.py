@@ -255,6 +255,7 @@ class Engine:
         self._gate_records: dict[tuple[str, int, str], tuple[float, dict]] = {}
         self._max_trade: str | None = None       # the max trade choice the queue was last brought in line with
         self._retag_at = -1e18
+        self._cat_retag_at = -1e18
         self.fix_notes: Counter = Counter()      # why an alpha got no fix (this run)
         self.scheduler = Scheduler(self)         # which work gets a slot; keeps the queues full
         self.quality = quality_mod.Quality(self) # margin and turnover: is the return thin per dollar traded?
@@ -1590,6 +1591,9 @@ class Engine:
                 self.conn.execute("UPDATE agent_candidates SET status = 'failed', error = ?, error_detail = ?, error_class = ?, "
                                   "finished_at = ? WHERE cand_id = ?",
                                   ((result.error or "unknown error")[:500], result.detail, classify(result.error), now, row["cand_id"]))
+                for op, attr in self.platform.signatures.learn_required(result.error, row["expression"]):
+                    self.event("info", f"learned from the platform: {op} needs '{attr}' given by name; expressions without it "
+                                       "are not queued any more")
                 if row["arm"]:
                     self.conn.execute("UPDATE agent_arms SET pulls = pulls + 1 WHERE arm = ?", (row["arm"],))
                 self.quota.note_result(bool(row["free"]), False, key)
@@ -1846,9 +1850,10 @@ class Engine:
         scope = str(self.c("properties.scope", "all"))
         where = "" if scope == "all" else "AND verdict NOT IN ('weak', 'neighbour') "
         self.gate_tag_backfill()
+        self.category_tag_backfill()
         rows = self.conn.execute(
             "SELECT cand_id, alpha_id, description, expression, region, delay, universe, stage, hyp_id, pattern, sharpe, turnover, "
-            "region_json, props_status FROM agent_candidates WHERE (props_status = 'retag' OR (props_status = 'pending' "
+            "region_json, props_status, dataset_id, field_id FROM agent_candidates WHERE (props_status = 'retag' OR (props_status = 'pending' "
             f"{where})) AND alpha_id IS NOT NULL ORDER BY (props_status = 'retag') DESC, finished_at LIMIT ?",
             (int(self.c("properties.per_loop", 2)),)).fetchall()
         base_tags = [str(t) for t in (self.c("properties.tags", ["alpha_vault"]) or []) if str(t).strip()]
@@ -1858,6 +1863,7 @@ class Engine:
                 break
             body: dict[str, Any] = {}
             tags = base_tags + [t for t in self.gate_tags(r) if t not in base_tags]
+            tags += [t for t in self.category_tags(r["dataset_id"], r["field_id"]) if t not in tags]
             if r["props_status"] == "retag":      # tagged before this tag existed: add it, keep what is there, no new description
                 requests_left -= 2                # one request to read the tags the alpha has, one to write them back
                 try:
@@ -1929,6 +1935,62 @@ class Engine:
             facts = regions.gate_facts(profile, {"is": {"sharpe": row["sharpe"], "turnover": row["turnover"], "checks": checks}},
                                        self.rules, row["expression"])
         return regions.gate_tags(rules, row["region"], row["sharpe"], facts)
+
+    def category_tags(self, dataset_id: str | None, field_id: str | None = None) -> list[str]:
+        """The tag that names the data category of an alpha's main field (`properties.category_tag`), e.g. `analyst`:
+        with it an alpha can be found by category on the platform. The category is the data set's own, from the vault."""
+        if not self.c("properties.category_tag", False):
+            return []
+        if not dataset_id and field_id:
+            row = self.conn.execute("SELECT dataset_id FROM datafields WHERE field_id = ? AND dataset_id IS NOT NULL LIMIT 1",
+                                    (field_id,)).fetchone()
+            dataset_id = row[0] if row else None
+        category = self._category_of(dataset_id) if dataset_id else None
+        if not category:
+            return []
+        tag = str(self.c("properties.category_tag_format", "{category}")).replace("{category}", str(category)).strip()
+        return [tag[:60]] if tag else []
+
+    def category_tag_backfill(self, chunk: int = 300) -> int:
+        """Alphas tagged before the category tag existed are marked to get it added (`props_status = 'retag'`: their
+        other tags and their description stay). `properties.category_backfill`: passed (default: the alphas that passed
+        their checks, the ones worth finding), all, or off. One walk over the finished candidates, a chunk a minute."""
+        scope = str(self.c("properties.category_backfill", "passed")).lower()
+        if scope not in ("passed", "all") or not self.c("properties.category_tag", False) \
+                or self.clock() - self._cat_retag_at < 60:
+            return 0
+        self._cat_retag_at = self.clock()
+        sig = f"{scope}|{self.c('properties.category_tag_format', '{category}')}"
+        try:
+            state = json.loads(self.get_state("category_tag_backfill") or "{}")
+        except ValueError:
+            state = {}
+        if state.get("sig") != sig:
+            state = {"sig": sig, "cursor": 0,
+                     "end": self.conn.execute("SELECT COALESCE(MAX(cand_id), 0) FROM agent_candidates").fetchone()[0], "marked": 0}
+        if state["cursor"] >= state["end"]:
+            return 0
+        passed = "" if scope == "all" else ("AND (fails = '' OR verdict IN ('passing', 'checking', 'correlated', 'check_failed', "
+                                            "'unverified', 'ready', 'robust_test', 'overfit', 'fragile', 'unstable')) ")
+        rows = self.conn.execute(
+            "SELECT cand_id, dataset_id, field_id, tags_set FROM agent_candidates WHERE cand_id > ? AND cand_id <= ? "
+            "AND status = 'done' AND alpha_id IS NOT NULL AND sharpe IS NOT NULL AND props_status = 'done' "
+            f"AND COALESCE(verdict, '') != 'neighbour' {passed}ORDER BY cand_id LIMIT ?",
+            (state["cursor"], state["end"], chunk)).fetchall()
+        marked = 0
+        for r in rows:
+            have = set((r["tags_set"] or "").split(","))
+            if any(t not in have for t in self.category_tags(r["dataset_id"], r["field_id"])):
+                self.conn.execute("UPDATE agent_candidates SET props_status = 'retag' WHERE cand_id = ?", (r["cand_id"],))
+                marked += 1
+        state["cursor"] = rows[-1]["cand_id"] if len(rows) == chunk else state["end"]
+        state["marked"] = int(state.get("marked", 0)) + marked
+        self.set_state("category_tag_backfill", json.dumps(state))
+        if state["cursor"] >= state["end"] and state["marked"]:
+            self.event("info", f"{state['marked']} alphas simulated earlier get a tag with their data category "
+                               f"({'those that passed their checks' if scope == 'passed' else 'all of them'}); "
+                               "their other tags and descriptions stay")
+        return marked
 
     def gate_tag_backfill(self, chunk: int = 300) -> int:
         """Alphas whose properties were set before a gate tag existed: those that meet it are marked to get the
@@ -2238,11 +2300,18 @@ class Engine:
         if stale:
             self.event("warning", f"{stale} candidates were marked running without a simulation; re-queued")
         self.set_state("desired", "run")
-        self.event("info", f"agent started (quota left today: {self.quota_left()})")
+        self.set_state("regular_desired", "run" if regular else "off")
+        self.event("info", f"agent started (quota left today: {self.quota_left()})"
+                           + ("" if regular else ": SuperAlpha lab only, regular alphas are off until you press Start agent"))
         try:
             while True:
                 self._loops += 1
                 desired = self.get_state("desired", "run")
+                if not self.regular and self.get_state("regular_desired", "off") == "run":
+                    # started as the SuperAlpha lab only (its Start button); Start agent switches the rest on here,
+                    # in the running process: nothing was set up differently, only this gate was closed
+                    self.regular = True
+                    self.event("info", "regular alphas switched on in the running agent (it was started as the SuperAlpha lab only)")
                 if self._loops % 15 == 0 or self._settings_changed():
                     self.reload_config()
                 try:

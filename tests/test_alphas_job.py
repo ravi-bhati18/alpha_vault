@@ -54,7 +54,9 @@ def ids(conn):
 def test_build_passes():
     assert [p["name"] for p in build_passes(CFG, "backfill", None)] == \
         ["recent", "sharpe", "active", "decommissioned", "hidden"]
-    assert [p["name"] for p in build_passes(CFG, "incremental", "x")] == ["modified", "hidden"]
+    assert [p["name"] for p in build_passes(CFG, "incremental", "x")] == ["new", "modified", "hidden"]
+    assert build_passes(CFG, "incremental", "x")[0] == {"name": "new", "filters": {}, "descending": True, "max_rows": None,
+                                                        "start": "x"}
     assert build_passes({**CFG, "include_hidden": False, "min_sharpe": None}, "backfill", None)[1]["name"] == "active"
 
 
@@ -102,6 +104,57 @@ def test_second_run_is_incremental(make_ctx):
     assert ctx.conn.execute("SELECT name FROM alphas WHERE alpha_id='A00000'").fetchone()[0] == "renamed"
     cursor_modes = [r[0] for r in ctx.conn.execute("SELECT status FROM extraction_runs WHERE job='alphas'")]
     assert cursor_modes == ["done", "done"]
+
+
+def test_a_resync_reads_only_new_alphas_when_the_platform_ignores_the_modified_filter(make_ctx):
+    """Seen on 22 Dec 2026: `dateModified>` came back with alphas last modified in 2024, and the "incremental" run
+    read the whole history again (341,007 rows, 3.9 hours). New alphas now come by creation date."""
+    alphas = make_alphas(400, START, 6 * 3600, status="UNSUBMITTED")
+    server = FakeAlphaServer(alphas, offset_cap=3, page_max=2)
+    ctx = make_ctx(server)
+    run_job(AlphasJob(ctx))
+    before, first_run = ids(ctx.conn), server.calls
+    assert len(before) < 20                                  # the backfill's scope: the newest few
+
+    server.ignore_modified = True
+    now = datetime.now(TZ).replace(microsecond=0)
+    new = make_alphas(3, now - timedelta(hours=2), 600, status="UNSUBMITTED", prefix="NEW")
+    alphas.extend(new)
+    run = run_job(AlphasJob(ctx))
+    assert ids(ctx.conn) == before | {a["id"] for a in new}  # the 400 old ones were not read again
+    assert server.calls - first_run <= 8                     # 3 new alphas, one look at "modified", one at hidden
+    assert "did not apply the dateModified filter" in ctx.conn.execute(
+        "SELECT error FROM extraction_runs ORDER BY run_id DESC LIMIT 1").fetchone()[0]
+    assert run.rows_upserted == 3 and get_state(ctx.conn, "alphas")["status"] == "done"
+
+    again = server.calls
+    run_job(AlphasJob(ctx))                                   # nothing new: a handful of requests, not the history
+    assert server.calls - again <= 8 and ids(ctx.conn) == before | {a["id"] for a in new}
+
+
+def test_a_position_saved_by_the_slow_incremental_sync_is_not_continued(make_ctx):
+    import json
+
+    from vault.jobs.base import save_cursor
+
+    alphas = make_alphas(400, START, 6 * 3600, status="UNSUBMITTED")
+    server = FakeAlphaServer(alphas, offset_cap=3, page_max=2)
+    server.ignore_modified = True
+    ctx = make_ctx(server)
+    run_job(AlphasJob(ctx))
+    before, first_run = ids(ctx.conn), server.calls
+    # an interrupted run of the older code: half way through the whole history, 300 windows still to go
+    old = {"mode": "incremental", "since": "2024-04-01T00:00:00-05:00", "pass": 0, "pass_rows": 9,
+           "pending": [["2024-04-09T00:00:00-05:00", "2024-07-20T00:00:00-05:00"]], "offset": 0}
+    with db.Transaction(ctx.conn):
+        save_cursor(ctx.conn, "alphas", old)
+        ctx.conn.execute("UPDATE sync_state SET status = 'interrupted' WHERE job = 'alphas'")
+    said = []
+    ctx.echo = said.append
+    run_job(AlphasJob(ctx))
+    assert any("older, slow incremental sync" in m for m in said)
+    assert server.calls - first_run <= 8 and ids(ctx.conn) == before
+    assert json.loads(json.dumps(get_state(ctx.conn, "alphas")))["cursor_json"] is None
 
 
 def test_full_flag_forces_backfill(make_ctx):

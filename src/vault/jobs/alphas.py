@@ -3,8 +3,15 @@
 Scope (config `alphas:`, your choice, not a BRAIN rule):
 - backfill (first run, or --full): the newest `recent_count` alphas, every alpha in the full
   history with IS sharpe > `min_sharpe`, hidden alphas, and all submitted ones.
-- incremental (later runs): everything modified since the last finished run, minus one day of
-  overlap, plus hidden alphas.
+- incremental (later runs): every alpha CREATED since the last finished run, minus one day of
+  overlap, plus hidden alphas. Then one look for older alphas that were modified since.
+
+Why "created": measured in the public edition on 22 Dec 2026, a request with `dateModified>=2026-12-19...`
+came back with alphas last modified in 2024. The platform did not apply that filter, so the "incremental"
+run walked the whole history: 341,007 rows in 3.9 hours, every day. `dateCreated>` is what the walker's
+windows are made of and is proven to work, so the new alphas come from a window that starts at `since`.
+The "modified" pass is kept for the day the filter works, and it checks every page: the first alpha that is
+older than `since` ends the pass (one request), with a note in the run.
 
 All passes use the date-window walker, so no query passes the 1,000 offset cap. The cursor
 (mode, pass, rows in pass, pending windows, offset) is saved with every page.
@@ -27,12 +34,16 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SECONDS_PER_ALPHA_PAGE = 6.0  # 100-alpha pages take 5-9 s server side (seen in Phase 2)
 OVERLAP = timedelta(days=1)
+CURSOR_VERSION = 2      # 1 (no number): the incremental pass was "modified since" over the whole history
 
 
 def build_passes(cfg: dict[str, Any], mode: str, since: str | None) -> list[dict[str, Any]]:
     passes: list[dict[str, Any]] = []
     if mode == "incremental":
-        passes.append({"name": "modified", "filters": {"dateModified>": since}, "descending": False, "max_rows": None})
+        passes.append({"name": "new", "filters": {}, "descending": True, "max_rows": None, "start": since})
+        if cfg.get("include_modified", True):
+            passes.append({"name": "modified", "filters": {"dateModified>": since}, "descending": True, "max_rows": None,
+                           "modified_since": since, "end": since})     # created before `since`: the rest is in "new"
     else:
         if cfg.get("recent_count"):
             passes.append({"name": "recent", "filters": {}, "descending": True, "max_rows": int(cfg["recent_count"])})
@@ -75,8 +86,8 @@ class AlphasJob(Job):
         page = int(self.cfg.get("page_size", 100))
         spp = self._seconds_per_page()
         if mode == "incremental":
-            return (f"incremental: alphas modified since {since} (+ hidden), date-windowed; "
-                    f"~{spp:.0f} s per page of {page}")
+            return (f"incremental: alphas created since {since} (+ hidden, + older ones the platform reports as "
+                    f"modified), date-windowed; ~{spp:.0f} s per page of {page}")
         pages = int(self.cfg.get("recent_count", 0)) // page
         sharpe_note = ""
         if self.cfg.get("min_sharpe") is not None:
@@ -93,10 +104,17 @@ class AlphasJob(Job):
 
     def execute(self, run: Run, cursor: dict[str, Any] | None) -> None:
         start, end = history_window(str(self.cfg.get("history_start", "2024-01-01")))
+        if cursor is not None and cursor.get("mode") == "incremental" and cursor.get("v") != CURSOR_VERSION:
+            # a run of the older code that was stopped half way through the whole history: its position means
+            # nothing to the passes of today. Start the incremental run again; it is short now.
+            self.ctx.echo("alphas: the saved position is from the older, slow incremental sync; starting a short one")
+            cursor = None
         if cursor is None:
             mode, since = self._mode()
-            cursor = {"mode": mode, "since": since, "pass": 0, "pass_rows": 0, **initial_cursor(start, end)}
-        meta = {"mode": cursor["mode"], "since": cursor.get("since")}
+            cursor = {"mode": mode, "since": since, "v": CURSOR_VERSION, "pass": 0, "pass_rows": 0}
+            first = build_passes(self.cfg, mode, since)
+            cursor.update(self._window(first[0], start, end) if first else initial_cursor(start, end))
+        meta = {"mode": cursor["mode"], "since": cursor.get("since"), "v": cursor.get("v")}
         passes = build_passes(self.cfg, meta["mode"], meta["since"])
         self.ctx.echo(f"alphas: {meta['mode']}" + (f" since {meta['since']}" if meta["since"] else "")
                       + f", passes: {', '.join(p['name'] for p in passes)}")
@@ -108,7 +126,8 @@ class AlphasJob(Job):
             p = passes[index]
 
             def next_pass() -> dict[str, Any]:
-                return {**meta, "pass": index + 1, "pass_rows": 0, **initial_cursor(start, end)}
+                window = self._window(passes[index + 1], start, end) if index + 1 < len(passes) else initial_cursor(start, end)
+                return {**meta, "pass": index + 1, "pass_rows": 0, **window}
 
             walker = AlphaWalker(self.ctx.client, page_size, int(self.cfg.get("window_cap", 1000)), p["descending"],
                                  workers=int(self.cfg.get("workers", 3)))
@@ -119,6 +138,12 @@ class AlphasJob(Job):
                 # Items on a split page come back again from the smaller window; count them once.
                 pass_rows = cursor["pass_rows"] + (0 if page.split else len(page.items))
                 pass_done = page.cursor is None or (p["max_rows"] is not None and pass_rows >= p["max_rows"])
+                if p.get("modified_since") and self._filter_ignored(page.items, p["modified_since"]):
+                    run.notes.append("the platform did not apply the dateModified filter: older alphas that changed "
+                                     "were not read again (new, submitted and hidden alphas are complete)")
+                    self.ctx.echo("  alphas [modified] skipped: the platform ignored the dateModified filter")
+                    page.items.clear()          # nothing of this page is news; the pass ends here
+                    pass_done = True
                 next_cursor = next_pass() if pass_done else {**meta, "pass": index, "pass_rows": pass_rows, **page.cursor}
                 with Transaction(self.conn):
                     run.rows_upserted += store_alphas(self.conn, page.items, raw_rel, now_iso())
@@ -131,6 +156,31 @@ class AlphasJob(Job):
                     break
             else:
                 cursor = next_pass()
+
+    @staticmethod
+    def _window(p: dict[str, Any], start: datetime, end: datetime) -> dict[str, Any]:
+        """The dateCreated window a pass starts with: the whole history, or the pass's own start or end."""
+        try:
+            begin = max(datetime.fromisoformat(p["start"]), start) if p.get("start") else start
+            finish = min(datetime.fromisoformat(p["end"]), end) if p.get("end") else end
+        except ValueError:
+            return initial_cursor(start, end)
+        return initial_cursor(begin, finish) if begin < finish else initial_cursor(start, end)
+
+    @staticmethod
+    def _filter_ignored(items: list[dict[str, Any]], since: str) -> bool:
+        """An alpha last modified well before `since` came back from a "modified since" request."""
+        try:
+            floor = datetime.fromisoformat(since) - timedelta(hours=1)
+        except ValueError:
+            return False
+        for item in items:
+            try:
+                if datetime.fromisoformat(str(item.get("dateModified"))) < floor:
+                    return True
+            except ValueError:
+                continue
+        return False
 
     def _progress(self, run: Run, p: dict[str, Any], pass_rows: int, page_size: int, started: float) -> None:
         rate = (time.monotonic() - started) / max(run.page, 1)

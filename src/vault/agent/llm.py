@@ -329,6 +329,11 @@ class ClaudeCLI:
 
 # base_url, environment variable holding the key, where to get a key, model preferences (regex, best first)
 PRESETS: dict[str, dict[str, Any]] = {
+    # Claude with an API key (the Claude Platform's Messages API): not the Claude Code CLI, which uses a Claude login.
+    # Checked against the API reference on 25 Dec 2026: version header, model ids, no `temperature` on this version.
+    "claude_api": {"type": "anthropic", "base_url": "https://api.anthropic.com/v1", "key_env": "ANTHROPIC_API_KEY",
+                   "key_url": "https://platform.claude.com/keys/api-keys", "models": {"default": "claude-opus-5-6"},
+                   "api_version": "2026-10-21"},
     "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "key_env": "GEMINI_API_KEY",
                "key_url": "https://aistudio.google.com/apikey",
                "prefer": [r"gemini-[\d.]+-flash$", r"gemini-[\d.]+-flash-(?!lite|image|tts|live)", r"gemini-.*flash"],
@@ -639,6 +644,103 @@ class OpenAICompat:
         return str(text), model, body.get("usage") or {}, int((time.monotonic() - started) * 1000)
 
 
+class AnthropicAPI(OpenAICompat):
+    """Claude through the Messages API with an API key (plain `requests`, like the other services here; the
+    Anthropic SDK is not part of this project's stack). The key comes from .env and is sent only to the API host."""
+
+    kind = "anthropic"
+    DEFAULT_MODEL = "claude-opus-5-6"
+
+    def __init__(self, *args: Any, api_version: str = "2026-10-21", max_tokens: int = 16000, thinking: str = "adaptive",
+                 **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.api_version = api_version
+        self.max_tokens = int(max_tokens)
+        self.thinking = thinking if thinking in ("adaptive", "off") else "adaptive"
+
+    def describe(self) -> str:
+        if not self._key():
+            return f"no key: put {self.key_env}=... in .env (create a key: {self.key_url})"
+        return self._url()
+
+    def _headers(self) -> dict[str, str]:
+        return {"x-api-key": self._key() or "", "anthropic-version": self.api_version, "content-type": "application/json"}
+
+    def list_models(self) -> list[str]:
+        try:
+            resp = self._session.get(f"{self._url()}/models?limit=100", headers=self._headers(), timeout=30)
+        except requests.RequestException as exc:
+            raise LLMError(f"{self.name}: not reachable ({type(exc).__name__})") from None
+        if resp.status_code != 200:
+            raise self._fail(resp)
+        items = (resp.json() or {}).get("data") or []
+        return sorted({str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")})
+
+    def model_for(self, role: str) -> str:
+        chosen = self.models.get(role) or self.models.get("default") or "auto"
+        return self.DEFAULT_MODEL if chosen == "auto" else chosen
+
+    def _fail(self, resp: requests.Response) -> LLMError:
+        error = super()._fail(resp)
+        if resp.status_code == 402:        # no credit left: asking again in a minute changes nothing
+            return LLMQuota(str(error), 3600.0)
+        if resp.status_code in (500, 504) and not isinstance(error, LLMQuota):
+            return LLMQuota(str(error), 120.0)
+        return error
+
+    def _complete(self, system: str, prompt: str, role: str, want_json: bool, temperature: float) -> tuple[str, str, dict[str, Any], int]:
+        # `temperature` is not sent: the API version used here does not take sampling settings.
+        if not self.available():
+            raise LLMNotLoggedIn(f"{self.name}: {self.describe()}")
+        model = self.model_for(role)
+        started = time.monotonic()
+        resp = None
+        for _ in range(2):
+            payload: dict[str, Any] = {"model": model, "max_tokens": self.max_tokens, "system": system,
+                                       "messages": [{"role": "user", "content": prompt}]}
+            if self.thinking == "adaptive":
+                payload["thinking"] = {"type": "adaptive"}
+            try:
+                resp = self._session.post(f"{self._url()}/messages", json=payload, headers=self._headers(), timeout=self.timeout)
+            except requests.Timeout:
+                raise LLMError(f"{self.name} did not answer within {self.timeout:.0f} s") from None
+            except requests.RequestException as exc:
+                raise LLMError(f"{self.name}: not reachable ({type(exc).__name__})") from None
+            if resp.status_code == 400 and self.thinking == "adaptive" and "thinking" in resp.text.lower():
+                self.thinking = "off"          # this model does not take adaptive thinking: ask without it
+                continue
+            break
+        if resp.status_code == 404:
+            raise LLMError(f"{self.name}: model {model!r} not found. Press Load models on the Settings tab and pick one.")
+        if resp.status_code != 200:
+            raise self._fail(resp)
+        try:
+            body = resp.json()
+            blocks = body["content"]
+            text = "".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise LLMError(f"{self.name}: unexpected response shape") from None
+        stop = body.get("stop_reason")
+        if stop == "refusal":
+            raise LLMError(f"{self.name}: the model declined to answer this request")
+        if stop == "max_tokens" and want_json:
+            raise LLMError(f"{self.name}: the answer was cut off at {self.max_tokens} tokens (raise max_tokens for this provider)")
+        usage = body.get("usage") or {}
+        return text, str(body.get("model") or model), {"prompt_tokens": usage.get("input_tokens"),
+                                                         "completion_tokens": usage.get("output_tokens")}, \
+            int((time.monotonic() - started) * 1000)
+
+
+def provider_kind(item: dict[str, Any]) -> str:
+    """claude_cli (the Claude Code program), anthropic (Claude with an API key) or openai_compat (everything else)."""
+    name = str(item.get("name") or "")
+    if item.get("type") in ("claude_cli", "anthropic", "openai_compat"):
+        return str(item["type"])
+    if name == "claude":
+        return "claude_cli"
+    return str(PRESETS.get(str(item.get("preset") or name), {}).get("type") or "openai_compat")
+
+
 # -- chain -------------------------------------------------------------------------------------
 
 class LLMChain:
@@ -773,7 +875,7 @@ def build_chain(research_cfg: dict[str, Any] | None, clock: Callable[[], float] 
         if not isinstance(item, dict) or not item.get("name") or item.get("enabled") is False:
             continue
         name = str(item["name"])
-        kind = item.get("type") or ("claude_cli" if name == "claude" else "openai_compat")
+        kind = provider_kind(item)
         if kind == "claude_cli" and not claude_cli_allowed(cfg):
             continue
         if kind == "claude_cli":
@@ -784,6 +886,15 @@ def build_chain(research_cfg: dict[str, Any] | None, clock: Callable[[], float] 
         preset = PRESETS.get(str(item.get("preset") or name), {})
         base_url = item.get("base_url") or preset.get("base_url")
         if not base_url:
+            continue
+        if kind == "anthropic":
+            providers.append(AnthropicAPI(
+                name, base_url, item.get("key_env", preset.get("key_env", "ANTHROPIC_API_KEY")),
+                item.get("models") or preset.get("models"), timeout_seconds=float(item.get("timeout_seconds", timeout)),
+                share_track_record=bool(item.get("share_track_record", False)), key_url=preset.get("key_url", ""), env=lookup,
+                max_prompt_chars=int(item.get("max_prompt_chars", 0) or 0), min_gap_seconds=float(item.get("min_gap_seconds", gap)),
+                api_version=str(item.get("api_version") or preset.get("api_version") or "2026-10-21"),
+                max_tokens=int(item.get("max_tokens", 16000)), thinking=str(item.get("thinking", "adaptive"))))
             continue
         providers.append(OpenAICompat(
             name, base_url, item.get("key_env", preset.get("key_env", "")), item.get("models") or preset.get("models"),

@@ -225,3 +225,64 @@ def test_a_plain_text_answer_and_the_chain_falls_through_to_the_next_provider():
     assert args[args.index("--tools") + 1] == "WebSearch,WebFetch" and args[args.index("--allowedTools") + 1] == "WebSearch,WebFetch"
     assert cli.ask_text("sys", "p", "review").data["web"] is False
     assert cli.seen[1][cli.seen[1].index("--tools") + 1] == "" and "--allowedTools" not in cli.seen[1]
+
+
+# -- Claude with an API key (Messages API) -------------------------------------------------------
+
+def _claude(text, stop="end_turn", thinking=True):
+    blocks = ([{"type": "thinking", "thinking": "weighing it", "signature": "s"}] if thinking else []) + [{"type": "text", "text": text}]
+    return Resp(200, {"type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": blocks, "stop_reason": stop,
+                      "usage": {"input_tokens": 900, "output_tokens": 40}})
+
+
+def test_claude_with_an_api_key_asks_the_messages_api_and_reads_the_text_blocks():
+    from vault.agent.llm import AnthropicAPI, LLMNotLoggedIn, LLMQuota, build_chain, provider_kind
+
+    http = Http([], [_claude(json.dumps(GOOD))])
+    llm = AnthropicAPI("claude_api", "https://api.test/v1", "ANTHROPIC_API_KEY", {"default": "claude-opus-5-6", "triage": "claude-haiku-5-5"},
+                       session=http, env={"ANTHROPIC_API_KEY": "sk-test-1"}.get)
+    reply = llm.ask_json("You are a quant.", "Answer.", SCHEMA)
+    assert reply.data == GOOD and reply.provider == "claude_api" and reply.model == "claude-opus-5-6"
+    assert (reply.input_tokens, reply.output_tokens) == (900, 40)
+    sent, headers = http.posts[0], http.headers_seen[0]
+    assert set(sent) == {"model", "max_tokens", "system", "messages", "thinking"}            # no temperature on this API version
+    assert sent["model"] == "claude-opus-5-6" and sent["thinking"] == {"type": "adaptive"} and sent["max_tokens"] == 16000
+    assert sent["messages"] == [{"role": "user", "content": "Answer."}] and sent["system"].startswith("You are a quant.")
+    assert headers == {"x-api-key": "sk-test-1", "anthropic-version": "2026-10-21", "content-type": "application/json"}
+    assert llm.model_for("triage") == "claude-haiku-5-5" and llm.model_for("review") == "claude-opus-5-6"
+
+    # a model that does not take adaptive thinking: asked again without it, and not offered it again
+    http = Http([], [Resp(400, {"type": "error", "error": {"type": "invalid_request_error", "message": "thinking: adaptive is not supported"}}),
+                     _claude("plain words", thinking=False), _claude("again", thinking=False)])
+    llm = AnthropicAPI("claude_api", "https://api.test/v1", "K", session=http, env={"K": "sk"}.get)
+    assert llm.ask_text("s", "p").data == {"text": "plain words", "web": False}
+    assert "thinking" in http.posts[0] and "thinking" not in http.posts[1]
+    assert llm.ask_text("s", "p").data["text"] == "again" and "thinking" not in http.posts[2]
+
+    def failing(resp):
+        return AnthropicAPI("claude_api", "https://api.test/v1", "K", session=Http([], [resp]), env={"K": "sk-secret-9"}.get)
+
+    with pytest.raises(LLMNotLoggedIn) as bad:
+        failing(Resp(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}})).ask_text("s", "p")
+    assert "ANTHROPIC" not in str(bad.value) and "sk-secret-9" not in str(bad.value) and "Check K in .env" in str(bad.value)
+    with pytest.raises(LLMQuota) as limited:
+        failing(Resp(429, {"type": "error", "error": {"type": "rate_limit_error", "message": "rate limit"}}, {"Retry-After": "30"})).ask_text("s", "p")
+    assert limited.value.retry_in == 30
+    with pytest.raises(LLMQuota) as broke:
+        failing(Resp(402, {"type": "error", "error": {"type": "billing_error", "message": "credit balance is too low"}})).ask_text("s", "p")
+    assert broke.value.retry_in == 3600
+    with pytest.raises(LLMQuota):
+        failing(Resp(529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})).ask_text("s", "p")
+    with pytest.raises(LLMError, match="cut off"):
+        failing(_claude('{"ok": tr', stop="max_tokens")).ask_json("s", "p", SCHEMA)
+    with pytest.raises(LLMError, match="declined"):
+        failing(_claude("", stop="refusal")).ask_text("s", "p")
+    assert not AnthropicAPI("claude_api", "https://api.test/v1", "K", session=Http([], []), env={}.get).available()
+
+    # in the provider list it is a preset of its own kind, next to the Claude Code CLI
+    assert provider_kind({"name": "claude_api"}) == "anthropic" and provider_kind({"name": "claude"}) == "claude_cli"
+    assert provider_kind({"name": "groq"}) == "openai_compat"
+    chain = build_chain({"claude_cli": False, "providers": [{"name": "claude_api"}, {"name": "groq"}]})
+    first = chain.providers[0]
+    assert isinstance(first, AnthropicAPI) and first.base_url == "https://api.anthropic.com/v1" and first.key_env == "ANTHROPIC_API_KEY"
+    assert first.model_for("plan") == "claude-opus-5-6" and first.share_track_record is False

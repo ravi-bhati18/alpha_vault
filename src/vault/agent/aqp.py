@@ -55,13 +55,27 @@ JUDGE_SCHEMA = {
     "required": ["alphas"], "additionalProperties": False,
 }
 
-WRITE_SYSTEM = """You write the description of an alpha for its author to paste on WorldQuant BRAIN. Plain, exact \
-English; no praise, no numbers that are not given to you, nothing you cannot see in the expression. Three parts, each \
-on its own line, in this form:
-Idea: the economic or behavioural reason, in one or two sentences.
-Rationale for data used: what each data field measures and why it fits the idea.
-Rationale for operators used: what each main operator does to the data here, in the order it is applied.
-Where the user's pasted FAQ of the competition asks for another form or other content, follow the FAQ."""
+WRITE_SYSTEM = """You write the description of an alpha for its author to paste on WorldQuant BRAIN. A reviewer who \
+has never seen the alpha must understand from it WHY the signal should work and HOW the expression implements it. \
+Write only what the expression, its settings and the notes on its fields and operators show: no praise, no performance \
+numbers (Sharpe, fitness, returns, turnover), no claim about results, nothing guessed.
+
+Three parts, each starting on its own line with exactly these labels:
+Idea: the hypothesis in one or two sentences: which behaviour or friction creates the opportunity, which stocks end up \
+bought and which sold (use the "sign" note), and over what horizon (read it from the windows in the expression).
+Rationale for data used: for EVERY data field of the expression, name it by its id, say what it measures (from its \
+note) and why it carries the idea. Where a note does not say what a field measures, say that plainly; do not guess.
+Rationale for operators used: go through the expression from the inside out; for each main operator say what it does \
+to the data here, with its window or group (for example: "ts_backfill(x, 120) carries the last reported value forward \
+for up to 120 days"). End with what the settings add (neutralization, decay) where they are part of the idea.
+
+Style: plain, exact English in full sentences, present tense, no first person, no bullet marks, 80 to 220 words in \
+all. Every alpha gets its own text: do not reuse a sentence between alphas. Where the user's pasted FAQ of the \
+competition asks for another form or other content, follow the FAQ."""
+
+PARTS = ("Idea:", "Rationale for data used:", "Rationale for operators used:")
+RESULT_WORDS = ("sharpe", "fitness", "drawdown", "backtest", "outperform", "% return", "annual return")
+REPAIR_ROUNDS = 2          # a description that misses a check is asked for again, this many times at most
 
 WRITE_SCHEMA = {
     "type": "object",
@@ -192,6 +206,95 @@ def choose(rows: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
     return picks
 
 
+def check_description(text: str, fields: list[str], faq: str = "") -> list[str]:
+    """What a written description still lacks. These checks are mine (what makes a description useful to a reader),
+    not rules of the platform or of the competition; with a pasted FAQ the form is the FAQ's, so only content is checked."""
+    low, problems = (text or "").lower(), []
+    if len((text or "").strip()) < 100:
+        problems.append("it is shorter than 100 characters")
+    if not faq:
+        missing = [p for p in PARTS if p.lower() not in low]
+        if missing:
+            problems.append("these parts are missing: " + ", ".join(missing))
+    unnamed = [f for f in fields[:8] if f.lower() not in low]
+    if unnamed:
+        problems.append("these data fields are not named and explained: " + ", ".join(unnamed))
+    boast = [w for w in RESULT_WORDS if w in low]
+    if boast:
+        problems.append("it talks about results (" + ", ".join(boast) + "): describe the idea, not the performance")
+    return problems
+
+
+def _write_notes(conn: sqlite3.Connection, r: dict[str, Any], region: str) -> list[str]:
+    """What the writer is told about one alpha beyond the expression: fuller field notes, what each operator does
+    (the platform's own definition), which side is bought, and what the settings do."""
+    lines = []
+    for f in r["fields"][:8]:
+        d = conn.execute("SELECT dataset_name, description, category_id, type FROM datafields WHERE field_id = ? "
+                         "ORDER BY (region = ?) DESC LIMIT 1", (f, region)).fetchone()
+        note = (d[1] if d and d[1] else "no description in the vault")[:400]
+        where = ", ".join(str(x) for x in ((d[0], d[2], d[3]) if d else ()) if x)
+        lines.append(f"  field {f}: {note}" + (f" [{where}]" if where else ""))
+    try:
+        names = list(parse(r["expression"] or "").operators)
+    except Exception:
+        names = []
+    for name in names[:12]:
+        o = conn.execute("SELECT definition, description FROM operators WHERE name = ?", (name,)).fetchone()
+        if o and (o[0] or o[1]):
+            lines.append(f"  operator {name}: {' - '.join(str(x) for x in o if x)[:240]}")
+    last = (r["expression"] or "").strip().rstrip(";").split(";")[-1].strip()
+    lines.append("  sign: " + ("the final expression starts with a minus, so stocks with HIGH values of the signal inside "
+                               "are sold and LOW values bought" if last.startswith("-") else
+                               "no leading minus: stocks with HIGH values of the final expression are bought, LOW values sold"))
+    lines.append(f"  settings: neutralization {r['neutralization']} (positions sum to zero inside each such group), "
+                 f"decay {r['decay']} (positions are averaged over that many days), delay {r['delay']}, universe {r['universe']}")
+    return lines
+
+
+def write_descriptions(conn: sqlite3.Connection, picks: list[dict[str, Any]], region: str, faq: str,
+                       ask: Callable[[str], Any], log: Callable[[str, Any, str | None], None] | None = None) -> str | None:
+    """Have a model write the picks' descriptions, check each one, and ask again for those that miss a check
+    (REPAIR_ROUNDS times at most). A text that still misses a part or is too short is not used: the vault's own
+    description stays. Returns the name of the writer, or None when no description of the model was used."""
+    head = (["THE COMPETITION'S FAQ, as the user pasted it (follow what it asks of a description)", faq[:6000], ""] if faq else [])
+    todo, writer, used = list(picks), None, False
+    for attempt in range(1 + REPAIR_ROUNDS):
+        lines = list(head)
+        for x in todo:
+            lines += [f"{x['ref']}: {x['expression'][:700]}", *_write_notes(conn, x, region)]
+            if x.get("idea"):
+                lines.append(f"  idea as judged by the reviewer: {x['idea']}")
+            if x.get("_problems"):
+                lines += [f"  your last text for {x['ref']}: {x['_draft'][:1200]}",
+                          f"  what is wrong with it: {'; '.join(x['_problems'])}. Write it again in full."]
+            lines.append("")
+        reply = ask("\n".join(lines + ["Write the description of every alpha above."]))
+        if log:
+            log("write" if attempt == 0 else "rewrite", reply, None)
+        writer = f"{reply.provider}:{reply.model}"
+        by_ref = {str(d.get("ref")): str(d.get("description") or "").strip() for d in (reply.data or {}).get("descriptions") or []
+                  if isinstance(d, dict)}
+        again = []
+        for x in todo:
+            draft = by_ref.get(x["ref"], "")
+            problems = check_description(draft, x["fields"], faq) if draft else ["no text came back"]
+            hard = [p for p in problems if p.startswith(("it is shorter", "these parts", "no text"))]
+            if draft and not hard:            # usable: kept even if a softer check is still open, which is then shown
+                x["text"], x["text_by"], used = draft[:3000], writer, True
+                x["text_checks"] = problems
+            if problems:
+                x["_draft"], x["_problems"] = draft, problems
+                again.append(x)
+        todo = again
+        if not todo:
+            break
+    for x in picks:
+        x.pop("_draft", None)
+        x.pop("_problems", None)
+    return writer if used else None
+
+
 def _block(conn: sqlite3.Connection, rows: list[dict[str, Any]], region: str, faq: str) -> list[str]:
     lines = []
     if faq:
@@ -261,26 +364,18 @@ def suggest(conn: sqlite3.Connection, cfg: dict[str, Any] | None, chain: LLMChai
         x["text_by"] = "rules"
     if planner != "rules" and picks:
         try:
-            lines = _block(conn, picks, r["region"], faq)
-            for x in picks:
-                if x.get("idea"):
-                    lines.append(f"{x['ref']} idea as judged: {x['idea']}")
-            reply = LLMChain(allowed, chain.clock).ask_json(
-                WRITE_SYSTEM, "\n".join(lines + ["", "Write the description of every alpha above."]), WRITE_SCHEMA, "plan")
-            if log:
-                log("write", reply, None)
-            by_ref = {str(d.get("ref")): str(d.get("description") or "") for d in (reply.data or {}).get("descriptions") or []
-                      if isinstance(d, dict)}
-            for x in picks:
-                if len(by_ref.get(x["ref"], "")) >= 60:
-                    x["text"], x["text_by"] = by_ref[x["ref"]][:3000], f"{reply.provider}:{reply.model}"
+            writers = LLMChain(allowed, chain.clock)
+            if write_descriptions(conn, picks, r["region"], faq,
+                                  lambda prompt: writers.ask_json(WRITE_SYSTEM, prompt, WRITE_SCHEMA, "plan"), log) is None:
+                note = ("The descriptions are the vault's own: the model's texts missed a part or were too short, "
+                        "also after being asked again.")
         except LLMError as exc:
             note = f"The descriptions are the vault's own (no model wrote them: {str(exc)[:160]})."
             if log:
                 log("write", None, str(exc))
     keep = ("alpha_id", "ref", "status", "universe", "delay", "decay", "neutralization", "expression", "sharpe", "fitness",
             "turnover", "drawdown", "margin", "os_kept", "robust", "parts", "measured", "score", "idea", "idea_score",
-            "strengths", "concerns", "overlap", "fields", "text", "text_by", "description", "date_submitted")
+            "strengths", "concerns", "overlap", "fields", "text", "text_by", "text_checks", "description", "date_submitted")
     slim = lambda x: {k: x.get(k) for k in keep if x.get(k) is not None}      # noqa: E731
     chosen = {x["alpha_id"] for x in picks}
     return {"pool": len(rows), "picks": [slim(x) for x in picks], "planner": planner, "note": note, "cycle": cyc,
